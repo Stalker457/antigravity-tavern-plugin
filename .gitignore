@@ -1,0 +1,33 @@
+# 依赖与构建产物（严禁进版本库）
+node_modules/
+dist/
+
+# 日志与临时文件
+*.log
+*.tmp
+.tmp/
+
+# 编辑器 / 操作系统噪声
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# 测试与覆盖率产物
+coverage/
+*.tsbuildinfo
+
+# 本仓库绝不包含 SillyTavern 源码；若误放置，直接忽略
+sillytavern/
+tavern-data/
+
+# 开发过程文档与早期探测目录（仅本机保留，不纳入公开仓库）
+feasibility_report_and_plan.md
+next_session_kickoff_prompt.md
+poc-phase0/
+docs/ACP_CACHE_OPTIMIZATION_REPORT.md
+docs/ACP_SESSION_FRESHNESS_PLAN.md
+docs/HANDOFF_*.md
+docs/ISSUES_TRACKER.md
+docs/PROGRESS.md
+docs/phase0-findings.md

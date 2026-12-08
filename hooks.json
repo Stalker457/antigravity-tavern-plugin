@@ -1,0 +1,31 @@
+{
+  "antigravity-tavern": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./dist/hooks/pre-invocation.mjs",
+        "timeout": 900
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./dist/hooks/stop.mjs",
+        "timeout": 30
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/hooks/pre-tool-use.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

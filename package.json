@@ -1,0 +1,28 @@
+{
+  "name": "antigravity-tavern-plugin",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Host official SillyTavern inside Antigravity Aux Pane with compliant one-way human trigger.",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/test.mjs",
+    "test:e2e": "node scripts/e2e/run-all.mjs",
+    "deploy": "node scripts/install.mjs",
+    "typecheck": "tsc --noEmit",
+    "install:st": "node dist/launcher/index.mjs --install-only",
+    "install:plugin": "node scripts/install.mjs",
+    "launcher": "node dist/launcher/index.mjs"
+  },
+  "dependencies": {
+    "yaml": "^2.6.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3"
+  }
+}
