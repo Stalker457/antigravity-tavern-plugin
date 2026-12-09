@@ -54,106 +54,150 @@ $script:AgyZhB64 = (
   'aW5kb3dzIOS4gOmUruWuieijhSA9PT09PT09PT09PT09PT09IiwibWVudV9vcHQxIjoiICAxKSBB' +
   'bnRpZ3Jhdml0eSBDTEkrU2lsbHlUYXZlcm7ni6znq4vlronoo4XvvIjmjqjojZDvvIkiLCJtZW51' +
   'X29wdDIiOiIgIDIpIOaOpeWFpeeOsOaciVNpbGx5VGF2ZXJuIiwibWVudV9vcHQzIjoiICAzKSBB' +
-  'bnRpZ3Jhdml0eSDmoYzpnaLnq6/pg6jnvbIiLCJtZW51X29wdDQiOiIgIDQpIOWNuOi9veacrOaP' +
-  'kuS7tiIsIm1lbnVfcHJvbXB0Ijoi6K+36YCJ5oup5pON5L2cIFsxLzIvMy8077yM6buY6K6kIDFd' +
-  'IiwibWVudV9pbnZhbGlkIjoi6Z2e5rOV6YCJ5oup77yaezB977yI6K+36L6T5YWlIDHjgIEy44CB' +
-  'MyDmiJYgNO+8ieOAgiIsIm1vZGVfZXJyIjoi5LiN5pSv5oyB55qE5qih5byP77yaezB977yI5LuF' +
-  '5pSv5oyBIGRlc2t0b3AgLyBjbGkgLyBleHRlcm5hbCAvIHVuaW5zdGFsbO+8ieOAgiIsIm1vZGVf' +
-  'c3VtbWFyeSI6IuaJp+ihjOaooeW8j++8mnswfSB8IOaPkuS7tuebruW9le+8mnsxfSIsImRlc2t0' +
-  'b3BfbWlzc2luZ18xIjoi5pyq5qOA5rWL5Yiw5pys5Zyw5bey5a6J6KOFIEFudGlncmF2aXR5IOah' +
-  'jOmdouerr++8iGh0dHBzOi8vYW50aWdyYXZpdHkuZ29vZ2xlL2Rvd25sb2Fk77yJ44CCIiwiZGVz' +
-  'a3RvcF9taXNzaW5nXzIiOiLohJrmnKzlsIbnu6fnu63lrozmiJDmj5Lku7bpg6jnvbLvvIzlkI7n' +
-  'u63lronoo4XlubbmiZPlvIAgQW50aWdyYXZpdHkg5qGM6Z2i56uv5Y2z5Y+v55u05o6l5L2/55So' +
-  '44CCIiwicmVwb191cGRhdGluZyI6IuajgOa1i+WIsOW3suacieS7k+W6k+ebruW9le+8jOato+Wc' +
-  'qOWwneivleabtOaWsO+8mnswfSIsInJlcG9fcHVsbF93YXJuIjoiZ2l0IHB1bGwg5pyq6IO95b+r' +
-  '6L+b5pu05paw77yM5bCG5Z+65LqO5b2T5YmN5pys5Zyw5Luj56CB57un57ut5p6E5bu66YOo572y' +
-  '44CCIiwicmVwb19jbG9uaW5nIjoi5q2j5Zyo5YWL6ZqG5LuT5bqT77yaezB9IiwicmVwb19jbG9u' +
-  'ZV9lcnIiOiJnaXQgY2xvbmUg5aSx6LSl77yIZXhpdD17MH3vvInjgIIiLCJucG1faW5zdGFsbGlu' +
-  'ZyI6Iuato+WcqOWuieijheS+nei1li4uLiIsIm5wbV9pbnN0YWxsX2VyciI6Im5wbS5jbWQgaW5z' +
-  'dGFsbCDlpLHotKXvvIhleGl0PXswfe+8ieOAgiIsImRlcGxveV9ydW5uaW5nIjoi5q2j5Zyo5omn' +
-  '6KGM5qGM6Z2i56uv5LiA6ZSu5p6E5bu644CB6YOo572y5o+S5Lu25LiO6aKE6KOF54us56uLIFNp' +
-  'bGx5VGF2ZXJuLi4uIiwiZGVwbG95X2VyciI6Im5wbS5jbWQgcnVuIGRlcGxveSDlpLHotKXvvIhl' +
-  'eGl0PXswfe+8ieOAgiIsImJ1aWxkX3J1bm5pbmciOiLmraPlnKjnvJbor5Hmj5Lku7blubbpooTo' +
-  'o4Xni6znq4sgU2lsbHlUYXZlcm4uLi4iLCJidWlsZF9vbmx5X3J1bm5pbmciOiLmraPlnKjnvJbo' +
-  'r5Hmj5Lku7bkuqfniakuLi4iLCJidWlsZF9lcnIiOiJucG0uY21kIHJ1biBidWlsZCDlpLHotKXv' +
-  'vIhleGl0PXswfe+8ieOAgiIsInN0X2luc3RhbGxfZXJyIjoi6aKE6KOFIFNpbGx5VGF2ZXJuIOWk' +
-  'sei0pe+8iGV4aXQ9ezB977yJ44CCIiwiYmF0X25hbWVfZGVza3RvcCI6IuWQr+WKqOmFkummhi3m' +
-  'tY/op4jlmajmqKHlvI8uYmF0IiwiYmF0X25hbWVfY2xpIjoi5ZCv5Yqo6YWS6aaGLmJhdCIsImJh' +
-  'dF9yZXBvX29rIjoi5bey55Sf5oiQ5b+r5o235ZCv5Yqo6ISa5pys77yaezB9IiwiYmF0X2Rlc2t0' +
-  'b3Bfb2siOiLlt7LlnKjmoYzpnaLnlJ/miJDlv6vmjbfmlrnlvI/vvJp7MH0iLCJleHRfc2Nhbm5p' +
-  'bmciOiLmraPlnKjmiavmj4/mnKzmnLrlt7LmnInnmoQgU2lsbHlUYXZlcm4g55uu5b2VLi4uIiwi' +
-  'ZXh0X2ZvdW5kX3RpdGxlIjoi5qOA5rWL5Yiw5Lul5LiL5bey5pyJIFNpbGx5VGF2ZXJuIOebruW9' +
-  'le+8miIsImV4dF9mb3VuZF9tYW51YWwiOiIgIDApIOaJi+WKqOi+k+WFpeWFtuS7lumFkummhuag' +
-  'ueebruW9lSIsImV4dF9jaG9vc2VfcHJvbXB0Ijoi6K+36YCJ5oup6KaB5o6l5YWl55qE6YWS6aaG' +
-  '57yW5Y+3IFvpu5jorqQgMV0iLCJleHRfY2hvb3NlX2ludmFsaWQiOiLpnZ7ms5XnvJblj7fvvJp7' +
-  'MH3jgIIiLCJleHRfaW5wdXRfcHJvbXB0Ijoi6K+36L6T5YWl77yI5oiW55u05o6l5ouW5YWl77yJ' +
-  '546w5pyJIFNpbGx5VGF2ZXJuIOagueebruW9lei3r+W+hCIsImV4dF9ub3RfZm91bmRfYXV0byI6' +
-  'IuacquiHquWKqOaOoua1i+WIsOeOsOaciSBTaWxseVRhdmVybiDnm67lvZXvvIzor7fmiYvliqjo' +
-  'vpPlhaXot6/lvoTjgIIiLCJleHRfbm9uX2ludGVyYWN0aXZlX25lZWQiOiLpnZ7kuqTkupIgZXh0' +
-  'ZXJuYWwg5qih5byP6ZyA5oyH5a6aIC1TdFJvb3QgPOeOsOaciemFkummhuagueebruW9lT7vvIjm' +
-  'nKroh6rliqjlrprkvY3liLDllK/kuIDphZLppobvvInjgIIiLCJleHRfYXV0b19waWNrZWQiOiLl' +
-  't7Loh6rliqjlrprkvY3liLDllK/kuIDnjrDmnInphZLppobvvJp7MH0iLCJleHRfZGlyX21pc3Np' +
-  'bmciOiLmjIflrprnmoTphZLppobnm67lvZXkuI3lrZjlnKjvvJp7MH0iLCJleHRfZGlyX3dhcm4i' +
-  'OiLor6Xnm67lvZXmnKrmo4DmtYvliLDlhbjlnosgU2lsbHlUYXZlcm4g5qCH6K+G77yIcGFja2Fn' +
-  'ZS5qc29uIC8gc2VydmVyLmpz77yJ77yM5bCG57un57ut5bCd6K+V5oyJ5qCH5YeG55uu5b2V57uT' +
-  '5p6E5rOo5YWl5o+S5Lu277yaezB9IiwiZXh0X2V4cG9ydGluZyI6Iuato+WcqOWQkeeOsOaciemF' +
-  'kummhuazqOWFpeaPkuS7tu+8mnswfSIsImV4dF9leHBvcnRfZXJyIjoi5a+85Ye65o+S5Lu25Yiw' +
-  '546w5pyJ6YWS6aaG5aSx6LSl77yIZXhpdD17MH3vvInjgIIiLCJleHRfY2ZnX29rIjoi5bey5qOA' +
-  '5rWL5Yiw546w5pyJ6YWS6aaGIGNvbmZpZy55YW1sIOW3suW8gOWQryBlbmFibGVTZXJ2ZXJQbHVn' +
-  'aW5zOiB0cnVl44CCIiwiZXh0X2NmZ19taXNzaW5nIjoi5pyq5Zyo546w5pyJ6YWS6aaG55uu5b2V' +
-  '5om+5YiwIGNvbmZpZy55YW1s77yM6K+35byA5ZCvIGVuYWJsZVNlcnZlclBsdWdpbnM6IHRydWUg' +
-  '5ZCO6YeN5ZCv6YWS6aaG44CCIiwiZXh0X2NmZ19uZWVkX3Byb21wdCI6IuajgOa1i+WIsOeOsOac' +
-  'iemFkummhiBjb25maWcueWFtbCDmnKrlvIDlkK8gZW5hYmxlU2VydmVyUGx1Z2luczogdHJ1Ze+8' +
-  'jOaYr+WQpuiHquWKqOWkh+S7veS4uiBjb25maWcueWFtbC5hZ3ktYmFrIOW5tuW8gOWQr++8n1tZ' +
-  'L25dIiwiZXh0X2NmZ191cGRhdGVkIjoi5bey5aSH5Lu95Y6f6YWN572u6IezIHswfe+8jOW5tuW8' +
-  'gOWQryBlbmFibGVTZXJ2ZXJQbHVnaW5zOiB0cnVl44CCIiwiZXh0X2NmZ19za2lwcGVkIjoi5bey' +
-  '5L+d5oyBIGNvbmZpZy55YW1sIOWOn+agt+S4jeWPmO+8jOivt+aJi+WKqOW8gOWQryBlbmFibGVT' +
-  'ZXJ2ZXJQbHVnaW5zOiB0cnVlIOWQjumHjeWQr+mFkummhuOAgiIsImV4dF9jZmdfbm9uaW50ZXJh' +
-  'Y3RpdmUiOiLmo4DmtYvliLAgY29uZmlnLnlhbWwg5pyq5byA5ZCvIGVuYWJsZVNlcnZlclBsdWdp' +
-  'bnM6IHRydWXvvIzor7fmiYvliqjmlLnkuLogdHJ1ZSDlkI7ph43lkK/phZLppobjgIIiLCJwYXRo' +
-  'c190aXRsZSI6IuWuieijheS9jee9ruaxh+aAu++8miIsInBhdGhfcmVwbyI6IiAg5o+S5Lu255uu' +
-  '5b2V77yaICAgICAgezB9IiwicGF0aF9zdF9hcHAiOiIgIOeLrOeri+mFkummhueoi+W6j++8miAg' +
-  'ezB9IiwicGF0aF9zdF9kYXRhIjoiICDni6znq4vphZLppobmlbDmja7vvJogIHswfSIsImRvbmVf' +
-  'YmFubmVyIjoiPT09PT09PT09PT09PT09PSDlronoo4XkuI7pg6jnvbLlrozmiJAgPT09PT09PT09' +
-  'PT09PT09PSIsImRvbmVfdXJsIjoi6YWS6aaG6K6/6Zeu5Zyw5Z2A77yaaHR0cDovLzEyNy4wLjAu' +
-  'MTp7MH0vIiwiZG9uZV9leHRfdXJsIjoi6YWS6aaG6K6/6Zeu5Zyw5Z2A77yaaHR0cDovLzEyNy4w' +
-  'LjAuMTp7MH0v77yI6YeN5ZCv546w5pyJIFNpbGx5VGF2ZXJuIOWQjuaJk+W8gO+8iSIsImRvbmVf' +
-  'ZGVza3RvcF8xIjoiMS4g5omT5byAIEFudGlncmF2aXR5IOahjOmdouerr+W5tuWQr+eUqOaPkuS7' +
-  'tu+8jOWcqOS+p+i+uSBBdXggUGFuZSDmiZPlvIAgU2lsbHlUYXZlcm7vvJsiLCJkb25lX2Rlc2t0' +
-  'b3BfMiI6IiAgIOaIluiAheebtOaOpeWPjOWHu+ahjOmdoueahOOAjOWQr+WKqOmFkummhi3mtY/o' +
-  'p4jlmajmqKHlvI8uYmF044CN5Zyo5rWP6KeI5Zmo5Lit5L2/55So44CCIiwiZG9uZV9jbGlfMSI6' +
-  'IjEuIOebtOaOpeWPjOWHu+ahjOmdoueahOOAjOWQr+WKqOmFkummhi5iYXTjgI3vvIznlKjmtY/o' +
-  'p4jlmajmiZPlvIDkuIrmlrnphZLppoblnLDlnYDjgIIiLCJkb25lX2V4dF8xIjoiMS4g5bey5bCG' +
-  '5o+S5Lu25rOo5YWl5Yiw5L2g55qE546w5pyJ6YWS6aaG77yaezB9IiwiZG9uZV9leHRfMiI6IiAg' +
-  'IC0g5pyN5Yqh56uv5o+S5Lu277yaezB9IiwiZG9uZV9leHRfMyI6IiAgIC0g5YmN56uv5omp5bGV' +
-  '77yaICB7MH0iLCJkb25lX2V4dF80IjoiMi4g6K+36YeN5ZCv5L2g55qE546w5pyJIFNpbGx5VGF2' +
-  'ZXJu77yM5omT5byA6aG16Z2i5ZCO6L+b5YWl5o+S5Lu25o6n5Yi25Lit5b+D54K55Ye744CM572R' +
-  '6aG155m75b2V44CN5a6M5oiQ5Liq5Lq6IEdvb2dsZSDotKblj7fmjojmnYPljbPlj6/lvIDogYrv' +
-  'vIEiLCJkb25lX2NvbW1vbl8yIjoiMi4g5o+S5Lu25bey6Ieq5Yqo5byA5ZCv6buY6K6kIEFDUCDm' +
-  'qKHlvI/lubboh6rliqjov57mjqUgQVBJIOerr+eCueOAgiIsImRvbmVfY29tbW9uXzMiOiIzLiDp' +
-  'ppbmrKHkvb/nlKjlj6rpnIDlnKjphZLppobmj5Lku7bmjqfliLbkuK3lv4Pngrnlh7vjgIznvZHp' +
-  'obXnmbvlvZXjgI3vvIzlrozmiJDkuKrkurogR29vZ2xlIOi0puWPt+aOiOadg+WNs+WPr+W8gOiB' +
-  'iu+8gSIsInVuaW5zdF9zdGFydCI6Ij09PT09PT09PT09PT09PT0g5Y246L29IEFudGlncmF2aXR5' +
-  'IFRhdmVybiBQbHVnaW4gPT09PT09PT09PT09PT09PSIsInVuaW5zdF9yZW1vdmVkIjoi5bey56e7' +
-  '6Zmk77yaezB9IiwidW5pbnN0X3NraXBfcmVwbyI6Iui3s+i/h+WIoOmZpOebruW9le+8iOacquiv' +
-  'huWIq+S4uuacrOaPkuS7tuS7k+W6k+ebruW9le+8ie+8mnswfSIsInVuaW5zdF9yZXBvX2xvY2tl' +
-  'ZCI6IuebruW9leiiq+W9k+WJjee7iOerr+aIluWFtuS7lui/m+eoi+WNoOeUqO+8jOacquiDveWu' +
-  'jOWFqOWIoOmZpO+8jOivt+WFs+mXreWNoOeUqOWQjuaJi+WKqOWIoOmZpO+8mnswfSIsInVuaW5z' +
-  'dF9ub3RoaW5nIjoi5pyq5qOA5rWL5Yiw5Y+v56e76Zmk55qE5o+S5Lu25q6L55WZ5paH5Lu244CC' +
-  'IiwidW5pbnN0X2RvbmUiOiLljbjovb3lrozmiJDvvIEiLCJ1bmluc3RfZG9uZV93aXRoX3N0Ijoi' +
-  '5Y246L295a6M5oiQ77yB5bey6L+e5ZCM54us56uL5a6J6KOF55qEIFNpbGx5VGF2ZXJuIOS4gOW5' +
-  'tuenu+mZpOOAgiIsInVuaW5zdF9tYW5hZ2VkX2ZvdW5kIjoi5qOA5rWL5Yiw6YCa6L+H5pa55byP' +
-  'IDEg54us56uL5a6J6KOF55qEIFNpbGx5VGF2ZXJu77yI5ZCr6KeS6Imy5Y2h5LiO6IGK5aSp6K6w' +
-  '5b2V77yJ77yaezB9IiwidW5pbnN0X2tlZXBfcHJvbXB0Ijoi5piv5ZCm5L+d55WZ6K+l54us56uL' +
-  '6YWS6aaG77yfW1kvbu+8jOm7mOiupOS/neeVmV0iLCJ1bmluc3Rfa2VwdF9iYXQiOiLlt7Lkv53n' +
-  'lZnnuq/lrpjmlrnphZLppoblubbmm7TmlrDlkK/liqjlv6vmjbfmlrnlvI/vvIjkuI3lkKvmnKzm' +
-  'j5Lku7bvvIzlnLDlnYAgaHR0cDovLzEyNy4wLjAuMToxODc2NS/vvInvvJp7MH0iLCJ1bmluc3Rf' +
-  'ZGF0YV9ub3RlIjoi5o+Q56S677ya54us56uL6YWS6aaG5pWw5o2u55uu5b2V5bey5Y6f5qC35L+d' +
-  '55WZ77yaezB9IiwiaGVscF90ZXh0Ijoi55So5rOV77yacG93ZXJzaGVsbCAtRXhlY3V0aW9uUG9s' +
-  'aWN5IEJ5cGFzcyAtRmlsZSBzY3JpcHRzXFxzZXR1cC13aW5kb3dzLnBzMSBbLU1vZGUgZGVza3Rv' +
-  'cHxjbGl8ZXh0ZXJuYWx8dW5pbnN0YWxsXSBbLVN0Um9vdCA8546w5pyJ6YWS6aaG55uu5b2VPl0g' +
-  'Wy1Qb3J0IDE4NzY1XSBbLVByb3h5IGh0dHA6Ly8uLi5dIFstSW5zdGFsbERpciA855uu5b2VPl0g' +
-  'Wy1SZXBvVXJsIDzlnLDlnYA+XSBbLVVuaW5zdGFsbF0gWy1Ob25JbnRlcmFjdGl2ZV0ifQ=='
+  'bnRpZ3Jhdml0eSDmoYzpnaLnq6/pg6jnvbIiLCJtZW51X29wdDQiOiIgIDQpIOabtOaWsOacrOaP' +
+  'kuS7tiIsIm1lbnVfcHJvbXB0Ijoi6K+36YCJ5oup5pON5L2cIFsxLzIvMy80LzXvvIzpu5jorqQg' +
+  'MV0iLCJtZW51X2ludmFsaWQiOiLpnZ7ms5XpgInmi6nvvJp7MH3vvIjor7fovpPlhaUgMeOAgTLj' +
+  'gIEz44CBNCDmiJYgNe+8ieOAgiIsIm1vZGVfZXJyIjoi5LiN5pSv5oyB55qE5qih5byP77yaezB9' +
+  '77yI5LuF5pSv5oyBIGRlc2t0b3AgLyBjbGkgLyBleHRlcm5hbCAvIHVwZGF0ZSAvIHVuaW5zdGFs' +
+  'bO+8ieOAgiIsIm1vZGVfc3VtbWFyeSI6IuaJp+ihjOaooeW8j++8mnswfSB8IOaPkuS7tuebruW9' +
+  'le+8mnsxfSIsImRlc2t0b3BfbWlzc2luZ18xIjoi5pyq5qOA5rWL5Yiw5pys5Zyw5bey5a6J6KOF' +
+  'IEFudGlncmF2aXR5IOahjOmdouerr++8iGh0dHBzOi8vYW50aWdyYXZpdHkuZ29vZ2xlL2Rvd25s' +
+  'b2Fk77yJ44CCIiwiZGVza3RvcF9taXNzaW5nXzIiOiLohJrmnKzlsIbnu6fnu63lrozmiJDmj5Lk' +
+  'u7bpg6jnvbLvvIzlkI7nu63lronoo4XlubbmiZPlvIAgQW50aWdyYXZpdHkg5qGM6Z2i56uv5Y2z' +
+  '5Y+v55u05o6l5L2/55So44CCIiwicmVwb191cGRhdGluZyI6IuajgOa1i+WIsOW3suacieS7k+W6' +
+  'k+ebruW9le+8jOato+WcqOWwneivleabtOaWsO+8mnswfSIsInJlcG9fcHVsbF93YXJuIjoiZ2l0' +
+  'IHB1bGwg5pyq6IO95b+r6L+b5pu05paw77yM5bCG5Z+65LqO5b2T5YmN5pys5Zyw5Luj56CB57un' +
+  '57ut5p6E5bu66YOo572y44CCIiwicmVwb19jbG9uaW5nIjoi5q2j5Zyo5YWL6ZqG5LuT5bqT77ya' +
+  'ezB9IiwicmVwb19jbG9uZV9lcnIiOiJnaXQgY2xvbmUg5aSx6LSl77yIZXhpdD17MH3vvInjgIIi' +
+  'LCJucG1faW5zdGFsbGluZyI6Iuato+WcqOWuieijheS+nei1li4uLiIsIm5wbV9pbnN0YWxsX2Vy' +
+  'ciI6Im5wbS5jbWQgaW5zdGFsbCDlpLHotKXvvIhleGl0PXswfe+8ieOAgiIsImRlcGxveV9ydW5u' +
+  'aW5nIjoi5q2j5Zyo5omn6KGM5qGM6Z2i56uv5LiA6ZSu5p6E5bu644CB6YOo572y5o+S5Lu25LiO' +
+  '6aKE6KOF54us56uLIFNpbGx5VGF2ZXJuLi4uIiwiZGVwbG95X2VyciI6Im5wbS5jbWQgcnVuIGRl' +
+  'cGxveSDlpLHotKXvvIhleGl0PXswfe+8ieOAgiIsImJ1aWxkX3J1bm5pbmciOiLmraPlnKjnvJbo' +
+  'r5Hmj5Lku7blubbpooToo4Xni6znq4sgU2lsbHlUYXZlcm4uLi4iLCJidWlsZF9vbmx5X3J1bm5p' +
+  'bmciOiLmraPlnKjnvJbor5Hmj5Lku7bkuqfniakuLi4iLCJidWlsZF9lcnIiOiJucG0uY21kIHJ1' +
+  'biBidWlsZCDlpLHotKXvvIhleGl0PXswfe+8ieOAgiIsInN0X2luc3RhbGxfZXJyIjoi6aKE6KOF' +
+  'IFNpbGx5VGF2ZXJuIOWksei0pe+8iGV4aXQ9ezB977yJ44CCIiwiYmF0X25hbWVfZGVza3RvcCI6' +
+  'IuWQr+WKqOmFkummhi3mtY/op4jlmajmqKHlvI8uYmF0IiwiYmF0X25hbWVfY2xpIjoi5ZCv5Yqo' +
+  '6YWS6aaGLmJhdCIsImJhdF9yZXBvX29rIjoi5bey55Sf5oiQ5b+r5o235ZCv5Yqo6ISa5pys77ya' +
+  'ezB9IiwiYmF0X2Rlc2t0b3Bfb2siOiLlt7LlnKjmoYzpnaLnlJ/miJDlv6vmjbfmlrnlvI/vvJp7' +
+  'MH0iLCJleHRfc2Nhbm5pbmciOiLmraPlnKjmiavmj4/mnKzmnLrlt7LmnInnmoQgU2lsbHlUYXZl' +
+  'cm4g55uu5b2VLi4uIiwiZXh0X2ZvdW5kX3RpdGxlIjoi5qOA5rWL5Yiw5Lul5LiL5bey5pyJIFNp' +
+  'bGx5VGF2ZXJuIOebruW9le+8miIsImV4dF9mb3VuZF9tYW51YWwiOiIgIDApIOaJi+WKqOi+k+WF' +
+  'peWFtuS7lumFkummhuagueebruW9lSIsImV4dF9jaG9vc2VfcHJvbXB0Ijoi6K+36YCJ5oup6KaB' +
+  '5o6l5YWl55qE6YWS6aaG57yW5Y+3IFvpu5jorqQgMV0iLCJleHRfY2hvb3NlX2ludmFsaWQiOiLp' +
+  'nZ7ms5XnvJblj7fvvJp7MH3jgIIiLCJleHRfaW5wdXRfcHJvbXB0Ijoi6K+36L6T5YWl77yI5oiW' +
+  '55u05o6l5ouW5YWl77yJ546w5pyJIFNpbGx5VGF2ZXJuIOagueebruW9lei3r+W+hCIsImV4dF9u' +
+  'b3RfZm91bmRfYXV0byI6IuacquiHquWKqOaOoua1i+WIsOeOsOaciSBTaWxseVRhdmVybiDnm67l' +
+  'vZXvvIzor7fmiYvliqjovpPlhaXot6/lvoTjgIIiLCJleHRfbm9uX2ludGVyYWN0aXZlX25lZWQi' +
+  'OiLpnZ7kuqTkupIgZXh0ZXJuYWwg5qih5byP6ZyA5oyH5a6aIC1TdFJvb3QgPOeOsOaciemFkumm' +
+  'huagueebruW9lT7vvIjmnKroh6rliqjlrprkvY3liLDllK/kuIDphZLppobvvInjgIIiLCJleHRf' +
+  'YXV0b19waWNrZWQiOiLlt7Loh6rliqjlrprkvY3liLDllK/kuIDnjrDmnInphZLppobvvJp7MH0i' +
+  'LCJleHRfZGlyX21pc3NpbmciOiLmjIflrprnmoTphZLppobnm67lvZXkuI3lrZjlnKjvvJp7MH0i' +
+  'LCJleHRfZGlyX3dhcm4iOiLor6Xnm67lvZXmnKrmo4DmtYvliLDlhbjlnosgU2lsbHlUYXZlcm4g' +
+  '5qCH6K+G77yIcGFja2FnZS5qc29uIC8gc2VydmVyLmpz77yJ77yM5bCG57un57ut5bCd6K+V5oyJ' +
+  '5qCH5YeG55uu5b2V57uT5p6E5rOo5YWl5o+S5Lu277yaezB9IiwiZXh0X2V4cG9ydGluZyI6Iuat' +
+  'o+WcqOWQkeeOsOaciemFkummhuazqOWFpeaPkuS7tu+8mnswfSIsImV4dF9leHBvcnRfZXJyIjoi' +
+  '5a+85Ye65o+S5Lu25Yiw546w5pyJ6YWS6aaG5aSx6LSl77yIZXhpdD17MH3vvInjgIIiLCJleHRf' +
+  'Y2ZnX29rIjoi5bey5qOA5rWL5Yiw546w5pyJ6YWS6aaGIGNvbmZpZy55YW1sIOW3suW8gOWQryBl' +
+  'bmFibGVTZXJ2ZXJQbHVnaW5zOiB0cnVl44CCIiwiZXh0X2NmZ19taXNzaW5nIjoi5pyq5Zyo546w' +
+  '5pyJ6YWS6aaG55uu5b2V5om+5YiwIGNvbmZpZy55YW1s77yM6K+35byA5ZCvIGVuYWJsZVNlcnZl' +
+  'clBsdWdpbnM6IHRydWUg5ZCO6YeN5ZCv6YWS6aaG44CCIiwiZXh0X2NmZ19uZWVkX3Byb21wdCI6' +
+  'IuajgOa1i+WIsOeOsOaciemFkummhiBjb25maWcueWFtbCDmnKrlvIDlkK8gZW5hYmxlU2VydmVy' +
+  'UGx1Z2luczogdHJ1Ze+8jOaYr+WQpuiHquWKqOWkh+S7veS4uiBjb25maWcueWFtbC5hZ3ktYmFr' +
+  'IOW5tuW8gOWQr++8n1tZL25dIiwiZXh0X2NmZ191cGRhdGVkIjoi5bey5aSH5Lu95Y6f6YWN572u' +
+  '6IezIHswfe+8jOW5tuW8gOWQryBlbmFibGVTZXJ2ZXJQbHVnaW5zOiB0cnVl44CCIiwiZXh0X2Nm' +
+  'Z19za2lwcGVkIjoi5bey5L+d5oyBIGNvbmZpZy55YW1sIOWOn+agt+S4jeWPmO+8jOivt+aJi+WK' +
+  'qOW8gOWQryBlbmFibGVTZXJ2ZXJQbHVnaW5zOiB0cnVlIOWQjumHjeWQr+mFkummhuOAgiIsImV4' +
+  'dF9jZmdfbm9uaW50ZXJhY3RpdmUiOiLmo4DmtYvliLAgY29uZmlnLnlhbWwg5pyq5byA5ZCvIGVu' +
+  'YWJsZVNlcnZlclBsdWdpbnM6IHRydWXvvIzor7fmiYvliqjmlLnkuLogdHJ1ZSDlkI7ph43lkK/p' +
+  'hZLppobjgIIiLCJwYXRoc190aXRsZSI6IuWuieijheS9jee9ruaxh+aAu++8miIsInBhdGhfcmVw' +
+  'byI6IiAg5o+S5Lu255uu5b2V77yaICAgICAgezB9IiwicGF0aF9zdF9hcHAiOiIgIOeLrOeri+mF' +
+  'kummhueoi+W6j++8miAgezB9IiwicGF0aF9zdF9kYXRhIjoiICDni6znq4vphZLppobmlbDmja7v' +
+  'vJogIHswfSIsImRvbmVfYmFubmVyIjoiPT09PT09PT09PT09PT09PSDlronoo4XkuI7pg6jnvbLl' +
+  'rozmiJAgPT09PT09PT09PT09PT09PSIsImRvbmVfdXJsIjoi6YWS6aaG6K6/6Zeu5Zyw5Z2A77ya' +
+  'aHR0cDovLzEyNy4wLjAuMTp7MH0vIiwiZG9uZV9leHRfdXJsIjoi6YWS6aaG6K6/6Zeu5Zyw5Z2A' +
+  '77yaaHR0cDovLzEyNy4wLjAuMTp7MH0v77yI6YeN5ZCv546w5pyJIFNpbGx5VGF2ZXJuIOWQjuaJ' +
+  'k+W8gO+8iSIsImRvbmVfZGVza3RvcF8xIjoiMS4g5omT5byAIEFudGlncmF2aXR5IOahjOmdouer' +
+  'r+W5tuWQr+eUqOaPkuS7tu+8jOWcqOS+p+i+uSBBdXggUGFuZSDmiZPlvIAgU2lsbHlUYXZlcm7v' +
+  'vJsiLCJkb25lX2Rlc2t0b3BfMiI6IiAgIOaIluiAheebtOaOpeWPjOWHu+ahjOmdoueahOOAjOWQ' +
+  'r+WKqOmFkummhi3mtY/op4jlmajmqKHlvI8uYmF044CN5Zyo5rWP6KeI5Zmo5Lit5L2/55So44CC' +
+  'IiwiZG9uZV9jbGlfMSI6IjEuIOebtOaOpeWPjOWHu+ahjOmdoueahOOAjOWQr+WKqOmFkummhi5i' +
+  'YXTjgI3vvIznlKjmtY/op4jlmajmiZPlvIDkuIrmlrnphZLppoblnLDlnYDjgIIiLCJkb25lX2V4' +
+  'dF8xIjoiMS4g5bey5bCG5o+S5Lu25rOo5YWl5Yiw5L2g55qE546w5pyJ6YWS6aaG77yaezB9Iiwi' +
+  'ZG9uZV9leHRfMiI6IiAgIC0g5pyN5Yqh56uv5o+S5Lu277yaezB9IiwiZG9uZV9leHRfMyI6IiAg' +
+  'IC0g5YmN56uv5omp5bGV77yaICB7MH0iLCJkb25lX2V4dF80IjoiMi4g6K+36YeN5ZCv5L2g55qE' +
+  '546w5pyJIFNpbGx5VGF2ZXJu77yM5omT5byA6aG16Z2i5ZCO6L+b5YWl5o+S5Lu25o6n5Yi25Lit' +
+  '5b+D54K55Ye744CM572R6aG155m75b2V44CN5a6M5oiQ5Liq5Lq6IEdvb2dsZSDotKblj7fmjojm' +
+  'nYPljbPlj6/lvIDogYrvvIEiLCJkb25lX2NvbW1vbl8yIjoiMi4g5o+S5Lu25bey6Ieq5Yqo5byA' +
+  '5ZCv6buY6K6kIEFDUCDmqKHlvI/lubboh6rliqjov57mjqUgQVBJIOerr+eCueOAgiIsImRvbmVf' +
+  'Y29tbW9uXzMiOiIzLiDpppbmrKHkvb/nlKjlj6rpnIDlnKjphZLppobmj5Lku7bmjqfliLbkuK3l' +
+  'v4Pngrnlh7vjgIznvZHpobXnmbvlvZXjgI3vvIzlrozmiJDkuKrkurogR29vZ2xlIOi0puWPt+aO' +
+  'iOadg+WNs+WPr+W8gOiBiu+8gSIsInVuaW5zdF9zdGFydCI6Ij09PT09PT09PT09PT09PT0g5Y24' +
+  '6L29IEFudGlncmF2aXR5IFRhdmVybiBQbHVnaW4gPT09PT09PT09PT09PT09PSIsInVuaW5zdF9y' +
+  'ZW1vdmVkIjoi5bey56e76Zmk77yaezB9IiwidW5pbnN0X3NraXBfcmVwbyI6Iui3s+i/h+WIoOmZ' +
+  'pOebruW9le+8iOacquivhuWIq+S4uuacrOaPkuS7tuS7k+W6k+ebruW9le+8ie+8mnswfSIsInVu' +
+  'aW5zdF9yZXBvX2xvY2tlZCI6IuebruW9leiiq+W9k+WJjee7iOerr+aIluWFtuS7lui/m+eoi+WN' +
+  'oOeUqO+8jOacquiDveWujOWFqOWIoOmZpO+8jOivt+WFs+mXreWNoOeUqOWQjuaJi+WKqOWIoOmZ' +
+  'pO+8mnswfSIsInVuaW5zdF9ub3RoaW5nIjoi5pyq5qOA5rWL5Yiw5Y+v56e76Zmk55qE5o+S5Lu2' +
+  '5q6L55WZ5paH5Lu244CCIiwidW5pbnN0X2RvbmUiOiLljbjovb3lrozmiJDvvIEiLCJ1bmluc3Rf' +
+  'ZG9uZV93aXRoX3N0Ijoi5Y246L295a6M5oiQ77yB5bey6L+e5ZCM54us56uL5a6J6KOF55qEIFNp' +
+  'bGx5VGF2ZXJuIOS4gOW5tuenu+mZpOOAgiIsInVuaW5zdF9tYW5hZ2VkX2ZvdW5kIjoi5qOA5rWL' +
+  '5Yiw6YCa6L+H5pa55byPIDEg54us56uL5a6J6KOF55qEIFNpbGx5VGF2ZXJu77yI5ZCr6KeS6Imy' +
+  '5Y2h5LiO6IGK5aSp6K6w5b2V77yJ77yaezB9IiwidW5pbnN0X2tlZXBfcHJvbXB0Ijoi5piv5ZCm' +
+  '5L+d55WZ6K+l54us56uL6YWS6aaG77yfW1kvbu+8jOm7mOiupOS/neeVmV0iLCJ1bmluc3Rfa2Vw' +
+  'dF9iYXQiOiLlt7Lkv53nlZnnuq/lrpjmlrnphZLppoblubbmm7TmlrDlkK/liqjlv6vmjbfmlrnl' +
+  'vI/vvIjkuI3lkKvmnKzmj5Lku7bvvIzlnLDlnYAgaHR0cDovLzEyNy4wLjAuMToxODc2NS/vvInv' +
+  'vJp7MH0iLCJ1bmluc3RfZGF0YV9ub3RlIjoi5o+Q56S677ya54us56uL6YWS6aaG5pWw5o2u55uu' +
+  '5b2V5bey5Y6f5qC35L+d55WZ77yaezB9IiwiaGVscF90ZXh0Ijoi55So5rOV77yacG93ZXJzaGVs' +
+  'bCAtRXhlY3V0aW9uUG9saWN5IEJ5cGFzcyAtRmlsZSBzY3JpcHRzXFxzZXR1cC13aW5kb3dzLnBz' +
+  'MSBbLU1vZGUgZGVza3RvcHxjbGl8ZXh0ZXJuYWx8dXBkYXRlfHVuaW5zdGFsbF0gWy1TdFJvb3Qg' +
+  'POeOsOaciemFkummhuebruW9lT5dIFstUG9ydCAxODc2NV0gWy1Qcm94eSBodHRwOi8vLi4uXSBb' +
+  'LUluc3RhbGxEaXIgPOebruW9lT5dIFstUmVwb1VybCA85Zyw5Z2APl0gWy1VcGRhdGVdIFstVW5p' +
+  'bnN0YWxsXSBbLU5vbkludGVyYWN0aXZlXSIsIm1lbnVfb3B0NSI6IiAgNSkg5Y246L295pys5o+S' +
+  '5Lu2IiwidmVyX3Vua25vd24iOiLmnKrnn6UiLCJwcmVzc19lbnRlcl9leGl0Ijoi5oyJ5Zue6L2m' +
+  '6ZSu5YWz6Zet56qX5Y+jLi4uIiwidXBkYXRlX3N0YXJ0IjoiPT09PT09PT09PT09PT09PSDmm7Tm' +
+  'lrAgQW50aWdyYXZpdHkgVGF2ZXJuIFBsdWdpbiA9PT09PT09PT09PT09PT09IiwidXBkYXRlX2No' +
+  'ZWNraW5nIjoi5q2j5Zyo5qOA5p+l5pys5Zyw54mI5pys5LiO6L+c56iL5LuT5bqT5pyA5paw54mI' +
+  '5pysLi4uIiwidXBkYXRlX3Zlcl9sb2NhbCI6IuacrOWcsOS7k+W6k+eJiOacrO+8mnswfSIsInVw' +
+  'ZGF0ZV92ZXJfZGVwbG95ZWQiOiLlvZPliY3lt7Lpg6jnvbLniYjmnKzvvJp2ezB9IiwidXBkYXRl' +
+  'X3Zlcl9yZW1vdGUiOiLku5PlupPmnIDmlrDniYjmnKzvvJp7MH0iLCJ1cGRhdGVfdmVyX3JlbW90' +
+  'ZV9iZWhpbmQiOiLku5PlupPmnIDmlrDniYjmnKzvvJp7MH3vvIjokL3lkI4gezF9IOS4quaPkOS6' +
+  'pO+8iSIsInVwZGF0ZV9yZW1vdGVfdW5rbm93biI6IuacquiDveiOt+WPlui/nOeoi+S7k+W6k+ac' +
+  'gOaWsOaPkOS6pOS/oeaBr++8iOe9kee7nOWPl+mZkOaIluacqumFjee9rui/nOerr+WIhuaUr++8' +
+  'ie+8jOWPr+mAieaLqeWfuuS6juacrOWcsOS7o+eggee7p+e7reWQjOatpeOAgiIsInVwZGF0ZV9h' +
+  'bHJlYWR5X2xhdGVzdCI6IuW9k+WJjeW3suaYr+acgOaWsOeJiOacrO+8mnswfSIsInVwZGF0ZV9j' +
+  'b25maXJtX25ldyI6IuajgOa1i+WIsOaWsOeJiOacrOaIluW+heWQjOatpeWPmOabtO+8jOaYr+WQ' +
+  'pueri+WNs+abtOaWsO+8n1tZL25dIiwidXBkYXRlX2NvbmZpcm1fZm9yY2UiOiLlvZPliY3lt7Lm' +
+  'mK/mnIDmlrDniYjmnKzvvIzmmK/lkKbku43opoHlvLrliLbph43mlrDmnoTlu7rlubblkIzmraXv' +
+  'vJ9beS9OXSIsInVwZGF0ZV9jb25maXJtX29mZmxpbmUiOiLmnKrog73ov57mjqXov5znqIvku5Pl' +
+  'upPmo4Dmn6Xmm7TmlrDvvIzmmK/lkKbln7rkuo7lvZPliY3mnKzlnLDku6PnoIHph43mlrDmnoTl' +
+  'u7rlubblkIzmraXvvJ9bWS9uXSIsInVwZGF0ZV9jYW5jZWxsZWQiOiLlt7Llj5bmtojmm7TmlrDv' +
+  'vIzmnKrlgZrku7vkvZXmlLnliqjjgIIiLCJ1cGRhdGVfcmVwb19taXNzaW5nIjoi5pyq5qOA5rWL' +
+  '5Yiw5bey5a6J6KOF55qE5o+S5Lu25LuT5bqT55uu5b2V77yaezB944CC6K+35YWI6YCJ5oupIDEv' +
+  'Mi8zIOWujOaIkOWuieijhe+8jOaIlumAmui/hyAtSW5zdGFsbERpciDmjIflrprlt7LmnInku5Pl' +
+  'upPot6/lvoTjgIIiLCJ1cGRhdGVfZGVza3RvcF9zeW5jIjoi5qOA5rWL5YiwIEFudGlncmF2aXR5' +
+  'IOahjOmdouerr+mDqOe9su+8jOato+WcqOWQjOatpeaPkuS7tuS6p+eJqe+8iOS/neeVmeaXouac' +
+  'iemFjee9ruS4juS8muivnee7keWumu+8iS4uLiIsInVwZGF0ZV9kZXNrdG9wX29rIjoi5bey5a6M' +
+  '5oiQ5qGM6Z2i56uv5o+S5Lu25LiO5omY566h6YWS6aaG5Lqn54mp5pu05paw44CC5aaC5qGM6Z2i' +
+  '56uv5q2j5Zyo6L+Q6KGM77yM6K+35Zyo5o+S5Lu26aG15YWz6Zet5YaN5byA5ZCv5LiA5qyh5o+S' +
+  '5Lu25Lul5Yqg6L295paw54mIIExhdW5jaGVy44CCIiwidXBkYXRlX21hbmFnZWRfc3luYyI6Iuaj' +
+  'gOa1i+WIsOeLrOeri+aJmOeuoSBTaWxseVRhdmVybu+8jOato+WcqOWQjOatpeacgOaWsOaPkuS7' +
+  'tuS6p+eJqe+8iOS4jeaUueWKqOerr+WPo+S4juWtmOaho++8iS4uLiIsInVwZGF0ZV9tYW5hZ2Vk' +
+  'X29rIjoi5bey5a6M5oiQ54us56uL5omY566hIFNpbGx5VGF2ZXJuIOaPkuS7tuabtOaWsOOAguWm' +
+  'gumFkummhuato+WcqOi/kOihjO+8jOivt+WFs+mXreaXp+eql+WPo+WQjumHjeaWsOWPjOWHu+OA' +
+  'jOWQr+WKqOmFkummhi5iYXTjgI3jgIIiLCJ1cGRhdGVfZXh0X3N5bmMiOiLmo4DmtYvliLDlt7Lm' +
+  'jqXlhaXnmoTnjrDmnIkgU2lsbHlUYXZlcm7vvIzmraPlnKjlkIzmraXmnIDmlrDmj5Lku7bkuqfn' +
+  'ianvvJp7MH0iLCJ1cGRhdGVfZXh0X29rIjoi5bey5a6M5oiQ546w5pyJIFNpbGx5VGF2ZXJuIOaP' +
+  'kuS7tuabtOaWsO+8mnswfe+8iOivt+mHjeWQr+ivpemFkummhuS9v+WFtueUn+aViO+8ieOAgiIs' +
+  'InVwZGF0ZV9leHRfbWlzc2luZyI6Iui3s+i/h+W3suS4jeWtmOWcqOeahOWklumDqOmFkummhui3' +
+  'r+W+hO+8mnswfSIsInVwZGF0ZV9ub190YXJnZXQiOiLmj5Lku7bku5PlupPku6PnoIHlt7Llrozm' +
+  'iJDmi4nlj5bkuI7nvJbor5HvvIzkvYbmnKrmo4DmtYvliLDlt7Lpg6jnvbLnm67moIfvvJvlpoLp' +
+  'nIDpg6jnvbLor7fph43mlrDov5DooYzohJrmnKzpgInmi6kgMS8yLzPjgIIiLCJ1cGRhdGVfZG9u' +
+  'ZSI6Ij09PT09PT09PT09PT09PT0g5o+S5Lu25pu05paw5oiQ5YqfID09PT09PT09PT09PT09PT0i' +
+  'LCJ1cGRhdGVfdmVyX3Jlc3VsdCI6IuabtOaWsOaIkOWKn++8geeJiOacrO+8mnswfSAtPiB7MX3v' +
+  'vIjlvZPliY3ov5DooYzniYjmnKzvvJp7MX3vvIkiLCJ1cGRhdGVfdmVyX3Jlc3VsdF9zYW1lIjoi' +
+  '5ZCM5q2l5a6M5oiQ77yB5b2T5YmN54mI5pys77yaezB9In0='
 )
 $script:M = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($script:AgyZhB64)) | ConvertFrom-Json
 
@@ -769,6 +813,354 @@ function Invoke-AgyTavernUninstall {
   }
 }
 
+function Test-PluginRepoDir {
+  param([string]$Dir)
+  if ([string]::IsNullOrWhiteSpace($Dir)) { return $false }
+  if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return $false }
+  $hasPkg = Test-Path -LiteralPath (Join-Path $Dir 'package.json') -PathType Leaf
+  $hasManifest = Test-Path -LiteralPath (Join-Path $Dir 'plugin.json') -PathType Leaf
+  return ($hasPkg -and $hasManifest)
+}
+
+function Resolve-UpdateRepoDir {
+  param(
+    [string]$ExplicitInstallDir = '',
+    [string]$DefaultInstallDir = ''
+  )
+  if (-not [string]::IsNullOrWhiteSpace($ExplicitInstallDir)) {
+    if (Test-PluginRepoDir -Dir $ExplicitInstallDir) {
+      return ([System.IO.Path]::GetFullPath($ExplicitInstallDir).TrimEnd('\'))
+    }
+    return ''
+  }
+  if ($PSScriptRoot) {
+    $scriptParent = Split-Path -Parent $PSScriptRoot
+    if (Test-PluginRepoDir -Dir $scriptParent) {
+      return ([System.IO.Path]::GetFullPath($scriptParent).TrimEnd('\'))
+    }
+  }
+  $cwd = (Get-Location).Path
+  if (Test-PluginRepoDir -Dir $cwd) {
+    return ([System.IO.Path]::GetFullPath($cwd).TrimEnd('\'))
+  }
+  if (Test-PluginRepoDir -Dir $DefaultInstallDir) {
+    return ([System.IO.Path]::GetFullPath($DefaultInstallDir).TrimEnd('\'))
+  }
+  return ''
+}
+
+function Get-JsonVersionFromText {
+  param([string]$JsonText = '')
+  if ([string]::IsNullOrWhiteSpace($JsonText)) { return '' }
+  if ($JsonText -match '"version"\s*:\s*"([^"]+)"') {
+    return $Matches[1].Trim()
+  }
+  return ''
+}
+
+function Get-JsonVersionFromFile {
+  param([string]$FilePath = '')
+  if ([string]::IsNullOrWhiteSpace($FilePath)) { return '' }
+  if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return '' }
+  try {
+    $raw = [System.IO.File]::ReadAllText($FilePath, [System.Text.Encoding]::UTF8)
+    return (Get-JsonVersionFromText -JsonText $raw)
+  } catch {
+    return ''
+  }
+}
+
+function Get-GitShortCommit {
+  param(
+    [string]$RepoDir,
+    [string]$Ref = 'HEAD'
+  )
+  if ([string]::IsNullOrWhiteSpace($RepoDir)) { return '' }
+  try {
+    $out = (& git.exe -C $RepoDir rev-parse --short $Ref 2>$null | Select-Object -First 1)
+    if ($LASTEXITCODE -eq 0 -and $out) {
+      return ([string]$out).Trim()
+    }
+  } catch {
+  }
+  return ''
+}
+
+function Format-VersionLabel {
+  param(
+    [string]$Version = '',
+    [string]$Commit = ''
+  )
+  if ($Version -and $Commit) { return "v$Version ($Commit)" }
+  if ($Version) { return "v$Version" }
+  if ($Commit) { return "($Commit)" }
+  return $script:M.ver_unknown
+}
+
+function Get-UpdateVersionSnapshot {
+  param(
+    [string]$RepoDir,
+    [string]$GlobalDir = ''
+  )
+  $localVer = Get-JsonVersionFromFile -FilePath (Join-Path $RepoDir 'package.json')
+  if (-not $localVer) {
+    $localVer = Get-JsonVersionFromFile -FilePath (Join-Path $RepoDir 'plugin.json')
+  }
+  $localCommit = Get-GitShortCommit -RepoDir $RepoDir -Ref 'HEAD'
+  $deployedVer = ''
+  if ($GlobalDir) {
+    $deployedVer = Get-JsonVersionFromFile -FilePath (Join-Path $GlobalDir 'plugin.json')
+  }
+
+  $remoteVer = ''
+  $remoteCommit = ''
+  $behindCount = 0
+  $fetchOk = $false
+  $upstreamRef = ''
+
+  if (Test-Path -LiteralPath (Join-Path $RepoDir '.git')) {
+    try {
+      & git.exe -C $RepoDir fetch --quiet 2>$null
+      if ($LASTEXITCODE -eq 0) { $fetchOk = $true }
+    } catch {
+    }
+
+    try {
+      $u = (& git.exe -C $RepoDir rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>$null | Select-Object -First 1)
+      if ($LASTEXITCODE -eq 0 -and $u) {
+        $upstreamRef = ([string]$u).Trim()
+      }
+    } catch {
+    }
+    if (-not $upstreamRef) {
+      try {
+        & git.exe -C $RepoDir rev-parse --verify origin/main 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { $upstreamRef = 'origin/main' }
+      } catch {
+      }
+    }
+
+    if ($upstreamRef) {
+      $remoteCommit = Get-GitShortCommit -RepoDir $RepoDir -Ref $upstreamRef
+      try {
+        $remotePkgLines = & git.exe -C $RepoDir show "${upstreamRef}:package.json" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $remotePkgLines) {
+          $remoteVer = Get-JsonVersionFromText -JsonText ($remotePkgLines -join "`n")
+        }
+      } catch {
+      }
+      try {
+        $rawBehind = (& git.exe -C $RepoDir rev-list --count "HEAD..${upstreamRef}" 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -eq 0 -and $rawBehind -and ([string]$rawBehind).Trim() -match '^\d+$') {
+          $behindCount = [int]([string]$rawBehind).Trim()
+        }
+      } catch {
+      }
+    }
+  }
+
+  $hasRemoteUpdate = ($behindCount -gt 0) -or ([bool]$remoteVer -and [bool]$localVer -and ($remoteVer -ne $localVer))
+  $hasDeployedMismatch = [bool]$deployedVer -and [bool]$localVer -and ($deployedVer -ne $localVer)
+  $hasUpdate = $hasRemoteUpdate -or $hasDeployedMismatch
+
+  return @{
+    LocalVersion = $localVer
+    LocalCommit = $localCommit
+    LocalLabel = (Format-VersionLabel -Version $localVer -Commit $localCommit)
+    DeployedVersion = $deployedVer
+    RemoteVersion = $remoteVer
+    RemoteCommit = $remoteCommit
+    RemoteLabel = (Format-VersionLabel -Version $remoteVer -Commit $remoteCommit)
+    BehindCount = $behindCount
+    FetchOk = $fetchOk
+    HasRemoteUpdate = $hasRemoteUpdate
+    HasDeployedMismatch = $hasDeployedMismatch
+    HasUpdate = $hasUpdate
+  }
+}
+
+function Wait-ForExitConfirm {
+  param([bool]$NonInteractiveFlag = $false)
+  if ($NonInteractiveFlag -or [Console]::IsInputRedirected -or ($env:AGY_TAVERN_SETUP_LOAD_ONLY -eq '1')) {
+    return
+  }
+  Write-Host ''
+  try {
+    [void](Read-Host $script:M.press_enter_exit)
+  } catch {
+  }
+}
+
+function Invoke-AgyTavernUpdate {
+  param(
+    [string]$ExplicitInstallDir = '',
+    [string]$DefaultInstallDir = '',
+    [string]$ExplicitStRoot = '',
+    [bool]$NonInteractiveFlag = $false
+  )
+  Write-Host ''
+  Write-Step $script:M.update_start
+
+  $repoDir = Resolve-UpdateRepoDir -ExplicitInstallDir $ExplicitInstallDir -DefaultInstallDir $DefaultInstallDir
+  if (-not $repoDir) {
+    $shown = if ($ExplicitInstallDir) { $ExplicitInstallDir } else { $DefaultInstallDir }
+    throw (Format-Msg $script:M.update_repo_missing @($shown))
+  }
+
+  Ensure-NodeJs
+  Ensure-Git
+  Ensure-AgyCli | Out-Null
+
+  Write-Step $script:M.update_checking
+  $globalDir = Get-GlobalPluginDir
+  $snap = Get-UpdateVersionSnapshot -RepoDir $repoDir -GlobalDir $globalDir
+
+  Write-Host ''
+  Write-Host (Format-Msg $script:M.update_ver_local @($snap.LocalLabel))
+  if ($snap.DeployedVersion) {
+    Write-Host (Format-Msg $script:M.update_ver_deployed @($snap.DeployedVersion))
+  }
+  if ($snap.RemoteLabel -ne $script:M.ver_unknown) {
+    if ($snap.BehindCount -gt 0) {
+      Write-Host (Format-Msg $script:M.update_ver_remote_behind @($snap.RemoteLabel, $snap.BehindCount))
+    } else {
+      Write-Host (Format-Msg $script:M.update_ver_remote @($snap.RemoteLabel))
+    }
+  } else {
+    Write-WarnLine $script:M.update_remote_unknown
+  }
+
+  if (-not $NonInteractiveFlag -and -not [Console]::IsInputRedirected) {
+    Write-Host ''
+    if ($snap.HasUpdate) {
+      $ans = (Read-Host $script:M.update_confirm_new).Trim()
+      if ($ans -match '^(?i)n(o)?$') {
+        Write-Step $script:M.update_cancelled
+        return
+      }
+    } elseif ($snap.FetchOk) {
+      Write-Ok (Format-Msg $script:M.update_already_latest @($snap.LocalLabel))
+      $ans = (Read-Host $script:M.update_confirm_force).Trim()
+      if ($ans -notmatch '^(?i)y(es)?$') {
+        Write-Step $script:M.update_cancelled
+        return
+      }
+    } else {
+      $ans = (Read-Host $script:M.update_confirm_offline).Trim()
+      if ($ans -match '^(?i)n(o)?$') {
+        Write-Step $script:M.update_cancelled
+        return
+      }
+    }
+  }
+
+  if (Test-Path -LiteralPath (Join-Path $repoDir '.git')) {
+    Write-Step (Format-Msg $script:M.repo_updating @($repoDir))
+    try {
+      & git.exe -C $repoDir pull --ff-only
+      if ($LASTEXITCODE -ne 0) {
+        Write-WarnLine $script:M.repo_pull_warn
+      }
+    } catch {
+      Write-WarnLine $script:M.repo_pull_warn
+    }
+  }
+
+  $updatedAny = $false
+  $updatedDesktop = $false
+
+  Push-Location -LiteralPath $repoDir
+  try {
+    Write-Step $script:M.npm_installing
+    & npm.cmd install
+    if ($LASTEXITCODE -ne 0) {
+      throw (Format-Msg $script:M.npm_install_err @($LASTEXITCODE))
+    }
+
+    Write-Step $script:M.build_only_running
+    & npm.cmd run build
+    if ($LASTEXITCODE -ne 0) {
+      throw (Format-Msg $script:M.build_err @($LASTEXITCODE))
+    }
+
+    # 1. Desktop global plugin dir (also updates managed ST bridge assets and validates plugin).
+    if (Test-Path -LiteralPath $globalDir -PathType Container) {
+      Write-Step $script:M.update_desktop_sync
+      & npm.cmd run deploy
+      if ($LASTEXITCODE -ne 0) {
+        throw (Format-Msg $script:M.deploy_err @($LASTEXITCODE))
+      }
+      Write-Ok $script:M.update_desktop_ok
+      $updatedDesktop = $true
+      $updatedAny = $true
+    }
+
+    # 2. Standalone managed SillyTavern (CLI mode) without changing port or desktop shortcuts.
+    $managedRoot = Get-ManagedPluginDataDir
+    $cliRoot = Get-CliPluginDataDir
+    $hasManagedSt = (Test-Path -LiteralPath (Join-Path $managedRoot 'sillytavern') -PathType Container) -or (Test-Path -LiteralPath (Join-Path $cliRoot 'sillytavern') -PathType Container)
+    if ($hasManagedSt -and -not $updatedDesktop) {
+      Write-Step $script:M.update_managed_sync
+      & node.exe dist\launcher\index.mjs --install-only
+      if ($LASTEXITCODE -ne 0) {
+        throw (Format-Msg $script:M.st_install_err @($LASTEXITCODE))
+      }
+      Write-Ok $script:M.update_managed_ok
+      $updatedAny = $true
+    }
+
+    # 3. Any attached external SillyTavern directories.
+    $extRoots = New-Object System.Collections.Generic.List[string]
+    $seenExt = New-Object System.Collections.Generic.HashSet[string]
+    $regFile = Get-ExternalRegistryFile
+    if (Test-Path -LiteralPath $regFile -PathType Leaf) {
+      foreach ($line in [System.IO.File]::ReadAllLines($regFile, [System.Text.Encoding]::UTF8)) {
+        $clean = $line.Trim()
+        if ($clean -and $seenExt.Add($clean.ToLowerInvariant())) {
+          $extRoots.Add($clean)
+        }
+      }
+    }
+    $explicitNorm = Normalize-UserPathInput -Raw $ExplicitStRoot
+    if ($explicitNorm -and $seenExt.Add($explicitNorm.ToLowerInvariant())) {
+      $extRoots.Add($explicitNorm)
+    }
+    foreach ($stRoot in $extRoots) {
+      if (-not (Test-Path -LiteralPath $stRoot -PathType Container)) {
+        Write-WarnLine (Format-Msg $script:M.update_ext_missing @($stRoot))
+        continue
+      }
+      Write-Step (Format-Msg $script:M.update_ext_sync @($stRoot))
+      & node.exe scripts\export-st-bundle.mjs --st-root $stRoot
+      if ($LASTEXITCODE -ne 0) {
+        throw (Format-Msg $script:M.ext_export_err @($LASTEXITCODE))
+      }
+      Write-Ok (Format-Msg $script:M.update_ext_ok @($stRoot))
+      $updatedAny = $true
+    }
+  } finally {
+    Pop-Location
+  }
+
+  $afterVer = Get-JsonVersionFromFile -FilePath (Join-Path $repoDir 'package.json')
+  if (-not $afterVer) {
+    $afterVer = Get-JsonVersionFromFile -FilePath (Join-Path $repoDir 'plugin.json')
+  }
+  $afterCommit = Get-GitShortCommit -RepoDir $repoDir -Ref 'HEAD'
+  $afterLabel = Format-VersionLabel -Version $afterVer -Commit $afterCommit
+
+  Write-Host ''
+  if (-not $updatedAny) {
+    Write-WarnLine $script:M.update_no_target
+  }
+  Write-Ok $script:M.update_done
+  if ($snap.LocalLabel -ne $afterLabel) {
+    Write-Ok (Format-Msg $script:M.update_ver_result @($snap.LocalLabel, $afterLabel))
+  } else {
+    Write-Ok (Format-Msg $script:M.update_ver_result_same @($afterLabel))
+  }
+}
+
 function Write-LauncherBat {
   param(
     [string]$TargetPath,
@@ -920,6 +1312,7 @@ function Parse-SetupArgs {
     switch -Regex ($tok) {
       '^(-h|--help|-Help)$' { $opts.Help = $true; $i++ }
       '^(-NonInteractive|--non-interactive|-y)$' { $opts.NonInteractive = $true; $i++ }
+      '^(-Update|--update)$' { $opts.Mode = 'update'; $i++ }
       '^(-Uninstall|--uninstall)$' { $opts.Mode = 'uninstall'; $i++ }
       '^(-RepoUrl|--repo)$' {
         if ($i + 1 -ge $RawArgs.Count) { throw "Missing value for $tok" }
@@ -964,9 +1357,10 @@ function Invoke-AgyTavernSetup {
   if (-not $RepoUrl) { $RepoUrl = $env:AGY_TAVERN_REPO_URL }
   if (-not $RepoUrl) { $RepoUrl = 'https://github.com/Stalker457/antigravity-tavern-plugin.git' }
 
-  $InstallDir = $opts.InstallDir
-  if (-not $InstallDir) { $InstallDir = $env:AGY_TAVERN_INSTALL_DIR }
-  if (-not $InstallDir) { $InstallDir = Join-Path $env:USERPROFILE 'antigravity-tavern-plugin' }
+  $ExplicitInstallDir = $opts.InstallDir
+  if (-not $ExplicitInstallDir) { $ExplicitInstallDir = $env:AGY_TAVERN_INSTALL_DIR }
+  $DefaultInstallDir = Join-Path $env:USERPROFILE 'antigravity-tavern-plugin'
+  $InstallDir = if ($ExplicitInstallDir) { $ExplicitInstallDir } else { $DefaultInstallDir }
 
   $Mode = $opts.Mode
   if (-not $Mode) { $Mode = $env:AGY_TAVERN_MODE }
@@ -1008,6 +1402,7 @@ function Invoke-AgyTavernSetup {
       Write-Host $script:M.menu_opt2
       Write-Host $script:M.menu_opt3
       Write-Host $script:M.menu_opt4
+      Write-Host $script:M.menu_opt5
       Write-Host ''
       $choice = (Read-Host $script:M.menu_prompt).Trim()
       switch ($choice) {
@@ -1015,13 +1410,19 @@ function Invoke-AgyTavernSetup {
         '1' { $selectedMode = 'cli' }
         '2' { $selectedMode = 'external' }
         '3' { $selectedMode = 'desktop' }
-        '4' { $selectedMode = 'uninstall' }
+        '4' { $selectedMode = 'update' }
+        '5' { $selectedMode = 'uninstall' }
         default { throw (Format-Msg $script:M.menu_invalid @($choice)) }
       }
     }
   }
-  if ($selectedMode -notin @('desktop', 'cli', 'external', 'uninstall')) {
+  if ($selectedMode -notin @('desktop', 'cli', 'external', 'update', 'uninstall')) {
     throw (Format-Msg $script:M.mode_err @($selectedMode))
+  }
+
+  if ($selectedMode -eq 'update') {
+    Invoke-AgyTavernUpdate -ExplicitInstallDir $ExplicitInstallDir -DefaultInstallDir $DefaultInstallDir -ExplicitStRoot $StRoot -NonInteractiveFlag $NonInteractiveFlag
+    return
   }
 
   Write-Step (Format-Msg $script:M.mode_summary @($selectedMode, $InstallDir))
@@ -1149,5 +1550,20 @@ function Invoke-AgyTavernSetup {
 }
 
 if ($env:AGY_TAVERN_SETUP_LOAD_ONLY -ne '1') {
-  Invoke-AgyTavernSetup -RawArgs $args
+  $entryOpts = Parse-SetupArgs -RawArgs $args
+  $entryNonInteractive = [bool]$entryOpts.NonInteractive -or ($env:AGY_TAVERN_NON_INTERACTIVE -eq '1')
+  $entryFailed = $false
+  try {
+    Invoke-AgyTavernSetup -RawArgs $args
+  } catch {
+    $entryFailed = $true
+    Write-SafeHost -Text ("[agy-setup] " + $_.Exception.Message) -Color 'Red'
+  } finally {
+    if (-not $entryOpts.Help) {
+      Wait-ForExitConfirm -NonInteractiveFlag $entryNonInteractive
+    }
+  }
+  if ($entryFailed) {
+    exit 1
+  }
 }

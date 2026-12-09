@@ -12,6 +12,10 @@ EXTERNAL_REGISTRY_FILE="$MANAGED_PLUGIN_DATA/external-st-roots.txt"
 
 REPO_URL="${AGY_TAVERN_REPO_URL:-$DEFAULT_REPO_URL}"
 INSTALL_DIR="${AGY_TAVERN_INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
+INSTALL_DIR_EXPLICIT=0
+if [ -n "${AGY_TAVERN_INSTALL_DIR:-}" ]; then
+  INSTALL_DIR_EXPLICIT=1
+fi
 MODE="${AGY_TAVERN_MODE:-}"
 HOST="127.0.0.1"
 PORT=""
@@ -34,10 +38,11 @@ Antigravity Tavern Linux 一键安装脚本
   bash scripts/setup-linux.sh [选项]
 
 模式:
-  --mode <systemd|headless|external|toggle|uninstall>
-                              执行模式。交互终端未指定时显示 1/2/3/4 菜单；
+  --mode <systemd|headless|external|toggle|update|uninstall>
+                              执行模式。交互终端未指定时显示 1/2/3/4/5 菜单；
                               非交互环境（curl | bash）默认 headless。
   --toggle                    切换服务启停（运行中关闭，已关闭则打开）。
+  --update                    等价于 --mode update（拉取最新代码、重新构建并原地同步已部署目标，不改动端口与存档）。
   --uninstall                 等价于 --mode uninstall（仅卸载本插件，绝不删 Node.js/Git/酒馆数据）。
   --start                     headless 模式安装完成后立即前台启动。
   --non-interactive, -y       不进行任何交互，模式默认 headless。
@@ -72,7 +77,7 @@ parse_args() {
         case "$1" in
           --mode) MODE="$2" ;;
           --repo) REPO_URL="$2" ;;
-          --dir) INSTALL_DIR="$2" ;;
+          --dir) INSTALL_DIR="$2"; INSTALL_DIR_EXPLICIT=1 ;;
           --host) HOST="$2" ;;
           --port) PORT="$2" ;;
           --st-root) ST_ROOT="$2" ;;
@@ -80,6 +85,7 @@ parse_args() {
         esac
         shift 2 ;;
       --toggle) MODE="toggle"; shift ;;
+      --update) MODE="update"; shift ;;
       --uninstall) MODE="uninstall"; shift ;;
       --start) START_NOW=1; shift ;;
       --non-interactive|-y) NON_INTERACTIVE=1; shift ;;
@@ -104,8 +110,8 @@ validate_port() {
 validate_common() {
   if [ -n "$MODE" ]; then
     case "$MODE" in
-      headless|systemd|external|toggle|uninstall) ;;
-      *) die "非法 --mode：$MODE（可选 systemd|headless|external|toggle|uninstall）" ;;
+      headless|systemd|external|toggle|update|uninstall) ;;
+      *) die "非法 --mode：$MODE（可选 systemd|headless|external|toggle|update|uninstall）" ;;
     esac
   fi
   [ -n "$REPO_URL" ] || die "--repo 不能为空"
@@ -231,16 +237,18 @@ resolve_mode() {
   printf '  1) Antigravity CLI+SillyTavern独立安装（推荐）\n'
   printf '  2) 接入现有SillyTavern\n'
   printf '  3) %s\n' "$toggle_label"
-  printf '  4) 卸载本插件\n'
-  printf '请输入 1/2/3/4 [默认 1]: '
+  printf '  4) 更新本插件\n'
+  printf '  5) 卸载本插件\n'
+  printf '请输入 1/2/3/4/5 [默认 1]: '
   local choice=""
   read -r choice || choice=""
   case "$choice" in
     1|"") MODE="systemd" ;;
     2) MODE="external" ;;
     3) MODE="toggle" ;;
-    4) MODE="uninstall" ;;
-    *) die "非法选择：$choice（请输入 1、2、3 或 4）" ;;
+    4) MODE="update" ;;
+    5) MODE="uninstall" ;;
+    *) die "非法选择：$choice（请输入 1、2、3、4 或 5）" ;;
   esac
 }
 
@@ -1052,6 +1060,317 @@ mode_toggle() {
   die "未检测到已安装的服务，请先选择 1 完成安装。"
 }
 
+is_plugin_repo_dir() {
+  local dir="$1"
+  [ -n "$dir" ] && [ -d "$dir" ] && [ -f "$dir/package.json" ] && [ -f "$dir/plugin.json" ]
+}
+
+resolve_update_repo_dir() {
+  if [ "$INSTALL_DIR_EXPLICIT" -eq 1 ]; then
+    if is_plugin_repo_dir "$INSTALL_DIR"; then
+      printf '%s' "$INSTALL_DIR"
+      return 0
+    fi
+    return 1
+  fi
+  local script_src="${BASH_SOURCE[0]:-}"
+  if [ -n "$script_src" ] && [ -f "$script_src" ]; then
+    local script_dir=""
+    script_dir="$(cd "$(dirname "$script_src")" 2>/dev/null && pwd -P || true)"
+    if [ -n "$script_dir" ]; then
+      local script_parent=""
+      script_parent="$(cd "$script_dir/.." 2>/dev/null && pwd -P || true)"
+      if is_plugin_repo_dir "$script_parent"; then
+        printf '%s' "$script_parent"
+        return 0
+      fi
+    fi
+  fi
+  if is_plugin_repo_dir "$PWD"; then
+    printf '%s' "$PWD"
+    return 0
+  fi
+  if is_plugin_repo_dir "$INSTALL_DIR"; then
+    printf '%s' "$INSTALL_DIR"
+    return 0
+  fi
+  return 1
+}
+
+read_json_version_from_text() {
+  printf '%s' "${1:-}" | grep -Eo '"version"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | sed -E 's/^"version"[[:space:]]*:[[:space:]]*"([^"]+)"$/\1/' || true
+}
+
+read_json_version_from_file() {
+  local file="$1"
+  [ -f "$file" ] || return 0
+  read_json_version_from_text "$(cat "$file" 2>/dev/null || true)"
+}
+
+git_short_commit() {
+  local repo="$1"
+  local ref="${2:-HEAD}"
+  git -C "$repo" rev-parse --short "$ref" 2>/dev/null || true
+}
+
+format_version_label() {
+  local ver="${1:-}"
+  local sha="${2:-}"
+  if [ -n "$ver" ] && [ -n "$sha" ]; then
+    printf 'v%s (%s)' "$ver" "$sha"
+  elif [ -n "$ver" ]; then
+    printf 'v%s' "$ver"
+  elif [ -n "$sha" ]; then
+    printf '(%s)' "$sha"
+  else
+    printf '%s' '未知'
+  fi
+}
+
+wait_for_exit_confirm() {
+  if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; then
+    printf '\n按回车键退出...'
+    local _dummy=""
+    read -r _dummy || true
+  fi
+}
+
+mode_update() {
+  setup_proxy
+  step "更新 Antigravity Tavern Plugin"
+  local resolved_repo=""
+  if ! resolved_repo="$(resolve_update_repo_dir)"; then
+    die "未检测到已安装的插件仓库目录：$INSTALL_DIR。请先选择 1 或 2 完成安装，或通过 --dir 指定已有仓库路径。"
+  fi
+  INSTALL_DIR="$resolved_repo"
+  info "插件仓库：$INSTALL_DIR"
+
+  ensure_basic_tools
+  ensure_node
+  ensure_agy
+
+  step "正在检查本地版本与远程仓库最新版本..."
+  local local_ver="" local_sha="" local_label="" deployed_ver=""
+  local_ver="$(read_json_version_from_file "$INSTALL_DIR/package.json")"
+  if [ -z "$local_ver" ]; then
+    local_ver="$(read_json_version_from_file "$INSTALL_DIR/plugin.json")"
+  fi
+  local_sha="$(git_short_commit "$INSTALL_DIR" "HEAD")"
+  local_label="$(format_version_label "$local_ver" "$local_sha")"
+  if [ -f "$GLOBAL_PLUGIN_DIR/plugin.json" ]; then
+    deployed_ver="$(read_json_version_from_file "$GLOBAL_PLUGIN_DIR/plugin.json")"
+  fi
+
+  local fetch_ok=0 upstream_ref="" remote_ver="" remote_sha="" remote_label="未知" behind_count=0
+  if [ -d "$INSTALL_DIR/.git" ]; then
+    if git -C "$INSTALL_DIR" fetch --quiet 2>/dev/null; then
+      fetch_ok=1
+    fi
+    upstream_ref="$(git -C "$INSTALL_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+    if [ -z "$upstream_ref" ] && git -C "$INSTALL_DIR" rev-parse --verify origin/main >/dev/null 2>&1; then
+      upstream_ref="origin/main"
+    fi
+    if [ -n "$upstream_ref" ]; then
+      remote_sha="$(git_short_commit "$INSTALL_DIR" "$upstream_ref")"
+      local remote_pkg=""
+      remote_pkg="$(git -C "$INSTALL_DIR" show "${upstream_ref}:package.json" 2>/dev/null || true)"
+      remote_ver="$(read_json_version_from_text "$remote_pkg")"
+      remote_label="$(format_version_label "$remote_ver" "$remote_sha")"
+      local raw_behind=""
+      raw_behind="$(git -C "$INSTALL_DIR" rev-list --count "HEAD..${upstream_ref}" 2>/dev/null || true)"
+      case "$raw_behind" in
+        ''|*[!0-9]*) behind_count=0 ;;
+        *) behind_count="$raw_behind" ;;
+      esac
+    fi
+  fi
+
+  printf '\n'
+  info "本地仓库版本：${local_label}"
+  if [ -n "$deployed_ver" ]; then
+    info "当前已部署版本：v${deployed_ver}"
+  fi
+  if [ "$remote_label" != "未知" ]; then
+    if [ "$behind_count" -gt 0 ]; then
+      info "仓库最新版本：${remote_label}（落后 ${behind_count} 个提交）"
+    else
+      info "仓库最新版本：${remote_label}"
+    fi
+  else
+    warn "未能获取远程仓库最新提交信息（网络受限或未配置远端分支），可选择基于本地代码继续同步。"
+  fi
+
+  local has_update=0
+  if [ "$behind_count" -gt 0 ]; then
+    has_update=1
+  elif [ -n "$remote_ver" ] && [ -n "$local_ver" ] && [ "$remote_ver" != "$local_ver" ]; then
+    has_update=1
+  elif [ -n "$deployed_ver" ] && [ -n "$local_ver" ] && [ "$deployed_ver" != "$local_ver" ]; then
+    has_update=1
+  fi
+
+  if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; then
+    local confirm_ans=""
+    printf '\n'
+    if [ "$has_update" -eq 1 ]; then
+      printf '检测到新版本或待同步变更，是否立即更新？[Y/n]: '
+      read -r confirm_ans || confirm_ans=""
+      case "$confirm_ans" in
+        n|N|no|NO)
+          info "已取消更新，未做任何改动。"
+          wait_for_exit_confirm
+          return 0
+          ;;
+      esac
+    elif [ "$fetch_ok" -eq 1 ]; then
+      ok "当前已是最新版本：${local_label}"
+      printf '当前已是最新版本，是否仍要强制重新构建并同步？[y/N]: '
+      read -r confirm_ans || confirm_ans=""
+      case "$confirm_ans" in
+        y|Y|yes|YES) ;;
+        *)
+          info "已取消更新，未做任何改动。"
+          wait_for_exit_confirm
+          return 0
+          ;;
+      esac
+    else
+      printf '未能连接远程仓库检查更新，是否基于当前本地代码重新构建并同步？[Y/n]: '
+      read -r confirm_ans || confirm_ans=""
+      case "$confirm_ans" in
+        n|N|no|NO)
+          info "已取消更新，未做任何改动。"
+          wait_for_exit_confirm
+          return 0
+          ;;
+      esac
+    fi
+  fi
+
+  if [ -d "$INSTALL_DIR/.git" ]; then
+    step "拉取最新代码：$INSTALL_DIR"
+    if ! git -C "$INSTALL_DIR" pull --ff-only; then
+      warn "git pull --ff-only 失败（本地修改或网络问题），继续基于当前代码构建更新。"
+    fi
+  fi
+
+  build_repo
+
+  local updated_any=0
+  local updated_global=0
+
+  # 1. Antigravity 全局插件目录（如有）
+  if [ -d "$GLOBAL_PLUGIN_DIR" ]; then
+    step "同步 Antigravity 全局插件目录：$GLOBAL_PLUGIN_DIR"
+    if ! ( cd "$INSTALL_DIR" && npm run deploy ); then
+      die "npm run deploy 失败，请检查上方日志。"
+    fi
+    ok "已完成 Antigravity 全局插件更新。"
+    updated_global=1
+    updated_any=1
+  fi
+
+  # 2. 独立托管 SillyTavern（保留原端口、start-tavern.sh 与存档）
+  if [ -d "$MANAGED_PLUGIN_DATA/sillytavern" ] || [ -d "$CLI_PLUGIN_DATA/sillytavern" ]; then
+    if [ "$updated_global" -eq 0 ]; then
+      step "同步独立托管 SillyTavern 插件产物（不改动端口与存档）"
+      run_install_only
+    fi
+    updated_any=1
+
+    if has_systemd_service && systemctl --user is-active --quiet agy-tavern.service 2>/dev/null; then
+      step "重启运行中的 systemd 服务：agy-tavern.service"
+      systemctl --user restart agy-tavern.service
+      ok "已完成独立托管 SillyTavern 插件更新并重启服务。"
+      local live_port=""
+      live_port="$(read_live_st_port "${AGY_TAVERN_PORT_WAIT_TRIES:-6}")"
+      print_access_info "$live_port"
+    else
+      local bg_pid=""
+      bg_pid="$(find_bg_launcher_pid)"
+      if [ -n "$bg_pid" ]; then
+        step "重启运行中的后台服务（旧 PID $bg_pid）"
+        kill "$bg_pid" 2>/dev/null || true
+        rm -f "$MANAGED_PLUGIN_DATA/headless.pid"
+        if [ -x "$INSTALL_DIR/start-tavern.sh" ]; then
+          mkdir -p "$MANAGED_PLUGIN_DATA"
+          nohup "$INSTALL_DIR/start-tavern.sh" >"$MANAGED_PLUGIN_DATA/launcher-bg.log" 2>&1 </dev/null &
+          local new_pid="$!"
+          printf '%s\n' "$new_pid" > "$MANAGED_PLUGIN_DATA/headless.pid"
+          ok "已完成独立托管 SillyTavern 插件更新并重启后台服务（PID $new_pid）。"
+          local bg_port=""
+          bg_port="$(read_live_st_port "${AGY_TAVERN_PORT_WAIT_TRIES:-6}")"
+          print_access_info "$bg_port"
+        else
+          ok "已完成独立托管 SillyTavern 插件更新，请重新启动服务。"
+        fi
+      else
+        ok "已完成独立托管 SillyTavern 插件更新（服务当前未运行，随时可选择 3 或运行 $INSTALL_DIR/start-tavern.sh 启动）。"
+      fi
+    fi
+  fi
+
+  # 3. 已接入的外部 SillyTavern（逐个同步最新产物）
+  local ext_roots=()
+  local ext_seen=""
+  if [ -f "$EXTERNAL_REGISTRY_FILE" ]; then
+    local line=""
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="$(strip_path_quotes "$line")"
+      if [ -n "$line" ]; then
+        case "$ext_seen" in
+          *"|$line|"*) ;;
+          *) ext_seen="${ext_seen}|$line|"; ext_roots+=("$line") ;;
+        esac
+      fi
+    done < "$EXTERNAL_REGISTRY_FILE"
+  fi
+  if [ -n "$ST_ROOT" ]; then
+    local explicit_st=""
+    explicit_st="$(strip_path_quotes "$ST_ROOT")"
+    if [ -n "$explicit_st" ]; then
+      case "$ext_seen" in
+        *"|$explicit_st|"*) ;;
+        *) ext_seen="${ext_seen}|$explicit_st|"; ext_roots+=("$explicit_st") ;;
+      esac
+    fi
+  fi
+
+  local st_dir=""
+  for st_dir in "${ext_roots[@]}"; do
+    if [ ! -d "$st_dir" ]; then
+      warn "跳过已不存在的外部酒馆路径：$st_dir"
+      continue
+    fi
+    step "同步已接入的外部酒馆：$st_dir"
+    if ! ( cd "$INSTALL_DIR" && node scripts/export-st-bundle.mjs --st-root "$st_dir" ); then
+      die "导出插件到外部酒馆失败：$st_dir"
+    fi
+    ok "已完成外部酒馆插件更新：$st_dir（请重启该酒馆使其生效）。"
+    updated_any=1
+  done
+
+  local after_ver="" after_sha="" after_label=""
+  after_ver="$(read_json_version_from_file "$INSTALL_DIR/package.json")"
+  if [ -z "$after_ver" ]; then
+    after_ver="$(read_json_version_from_file "$INSTALL_DIR/plugin.json")"
+  fi
+  after_sha="$(git_short_commit "$INSTALL_DIR" "HEAD")"
+  after_label="$(format_version_label "$after_ver" "$after_sha")"
+
+  if [ "$updated_any" -eq 0 ]; then
+    warn "插件仓库已完成拉取与编译，但未检测到已部署目标；如需部署请重新运行脚本选择 1 或 2。"
+  fi
+  printf '\n'
+  ok "================ 插件更新成功 ================"
+  if [ "$local_label" != "$after_label" ]; then
+    ok "更新成功！版本：${local_label} -> ${after_label}（当前运行版本：${after_label}）"
+  else
+    ok "同步完成！当前版本：${after_label}"
+  fi
+  wait_for_exit_confirm
+}
+
 main() {
   parse_args "$@"
   validate_common
@@ -1060,6 +1379,11 @@ main() {
 
   if [ "$MODE" = "toggle" ]; then
     mode_toggle
+    return 0
+  fi
+
+  if [ "$MODE" = "update" ]; then
+    mode_update
     return 0
   fi
 

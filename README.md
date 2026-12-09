@@ -39,21 +39,22 @@
 irm https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-windows.ps1 | iex
 ```
 
-自动检测并补装缺失的 Node.js / Git / `agy` CLI，支持独立新装酒馆（推荐）、接入现有酒馆、桌面端部署及卸载。
+自动检测并补装缺失的 Node.js / Git / `agy` CLI，支持独立新装酒馆（推荐）、接入现有酒馆、桌面端部署、一键更新及卸载。
 
 <details>
 <summary>Windows 本地脚本参数与常见说明</summary>
 
-- **交互菜单 4 项**：
+- **交互菜单 5 项**：
   1. `Antigravity CLI + SillyTavern 独立安装`（推荐）：免桌面端，自动新装独立隔离酒馆并生成桌面快捷方式，不碰原有酒馆；
   2. `接入现有 SillyTavern`：自动探测已有酒馆并仅注入插件；
   3. `Antigravity 桌面端部署`：额外支持桌面端 Aux Pane 内嵌面板；
-  4. `卸载本插件`：仅卸载插件，不删 Node.js / Git / `agy` CLI 或任何酒馆存档与角色卡。
+  4. `更新本插件`：自动拉取最新代码、重新构建并按原有部署形态原地同步，不改动端口、配置、存档与登录态；
+  5. `卸载本插件`：仅卸载插件，不删 Node.js / Git / `agy` CLI 或任何酒馆存档与角色卡。
 - **已克隆仓库本地运行**（PowerShell 5.1 默认 `Restricted` 策略需显式绕过）：
   ```powershell
   powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1
   ```
-- **CLI 参数**：`-Mode desktop|cli|external|uninstall`、`-StRoot <现有酒馆目录>`、`-Port`、`-Proxy`、`-Uninstall`、`-NonInteractive`。
+- **CLI 参数**：`-Mode desktop|cli|external|update|uninstall`、`-StRoot <现有酒馆目录>`、`-Port`、`-Proxy`、`-Update`、`-Uninstall`、`-NonInteractive`。
 - **注意**：Antigravity 桌面端安装包**不包含**独立的 `agy` CLI；脚本会自动补装，如需手动安装可执行 `irm https://antigravity.google/cli/install.ps1 | iex`。
 
 </details>
@@ -64,13 +65,13 @@ irm https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/
 curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh | bash
 ```
 
-自动检测并补装依赖，支持 `systemd` 后台常驻（推荐）、接入现有酒馆、一键启停与卸载。
+自动检测并补装依赖，支持 `systemd` 后台常驻（推荐）、接入现有酒馆、一键启停、一键更新与卸载。
 
 <details>
 <summary>Linux 参数与 PATH 说明</summary>
 
-- **交互菜单 4 项**：`1` 独立安装并注册 systemd 后台服务（无 systemd 自动降级）、`2` 接入现有酒馆、`3` 关闭/打开服务、`4` 仅卸载本插件。
-- **CLI 参数**：`--mode systemd|headless|external|toggle|uninstall`、`--st-root`、`--toggle`、`--uninstall`、`--host`、`--port`、`--proxy`、`--non-interactive`。
+- **交互菜单 5 项**：`1` 独立安装并注册 systemd 后台服务（无 systemd 自动降级）、`2` 接入现有酒馆、`3` 关闭/打开服务、`4` 更新本插件（保留原端口与存档，运行中服务自动重启）、`5` 仅卸载本插件。
+- **CLI 参数**：`--mode systemd|headless|external|toggle|update|uninstall`、`--st-root`、`--toggle`、`--update`、`--uninstall`、`--host`、`--port`、`--proxy`、`--non-interactive`。
 - **补 PATH**：装完 `agy` 后若提示找不到命令，在当前 shell 执行：
   ```bash
   export PATH="$HOME/.local/bin:$HOME/.agy/bin:$PATH"
@@ -100,6 +101,14 @@ bash scripts/docker-setup.sh enable --proxy http://<host>:<port> # 配置代理
 - 已有酒馆容器的所有新增文件统一收口在 `<ST目录>/agy-bridge/`。
 
 </details>
+
+### 如何更新已部署版本
+
+无需卸载重装，不会影响角色卡、聊天记录、端口设置或 Google 登录态：
+
+- **Windows**：重新运行一键安装脚本，选择 **`4) 更新本插件`**（或在已克隆目录执行 `powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1 -Update`）。
+- **Linux / WSL2**：重新运行一键安装脚本，选择 **`4) 更新本插件`**（或直接执行 `bash scripts/setup-linux.sh --update`）。
+- **Docker / NAS**：在插件源码目录执行 `bash scripts/docker-setup.sh update`（或在交互菜单选择 `3) 同步更新插件 / 重建底座（update）`），自动拉取最新代码、重新编译并重启容器。
 
 ### 首次使用只需 1 步
 

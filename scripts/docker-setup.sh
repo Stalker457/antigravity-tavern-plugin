@@ -1266,9 +1266,184 @@ verify_stack() {
   log "    彻底卸载：bash ${AGY_DIR}/${SCRIPT_NAME} uninstall"
 }
 
+UPDATE_BEFORE_LABEL=""
+UPDATE_REPO_ROOT=""
+UPDATE_CANCELLED=0
+
+read_json_version_from_text() {
+  printf '%s' "${1:-}" | grep -Eo '"version"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | sed -E 's/^"version"[[:space:]]*:[[:space:]]*"([^"]+)"$/\1/' || true
+}
+
+read_json_version_from_file() {
+  local file="$1"
+  [ -f "$file" ] || return 0
+  read_json_version_from_text "$(cat "$file" 2>/dev/null || true)"
+}
+
+git_short_commit() {
+  local repo="$1"
+  local ref="${2:-HEAD}"
+  git -C "$repo" rev-parse --short "$ref" 2>/dev/null || true
+}
+
+format_version_label() {
+  local ver="${1:-}"
+  local sha="${2:-}"
+  if [ -n "$ver" ] && [ -n "$sha" ]; then
+    printf 'v%s (%s)' "$ver" "$sha"
+  elif [ -n "$ver" ]; then
+    printf 'v%s' "$ver"
+  elif [ -n "$sha" ]; then
+    printf '(%s)' "$sha"
+  else
+    printf '%s' '未知'
+  fi
+}
+
+wait_for_exit_confirm() {
+  if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; then
+    printf '\n按回车键退出...'
+    local _dummy=""
+    read -r _dummy || true
+  fi
+}
+
+refresh_repo_for_update() {
+  UPDATE_BEFORE_LABEL=""
+  UPDATE_REPO_ROOT=""
+  UPDATE_CANCELLED=0
+  [ "$ACTION" = "update" ] || return 0
+  [ -z "$BUNDLE_DIR" ] && [ -z "$BUNDLE_URL" ] || return 0
+
+  local script_dir=""
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  local repo_root=""
+  repo_root="$(cd "${script_dir}/.." && pwd)"
+  if [ ! -f "${repo_root}/package.json" ] || [ ! -d "${repo_root}/src" ]; then
+    return 0
+  fi
+
+  UPDATE_REPO_ROOT="$repo_root"
+
+  log "update 场景：正在检查本地版本与远程仓库最新版本..."
+  local local_ver="" local_sha="" local_label="" deployed_ver=""
+  local_ver="$(read_json_version_from_file "${repo_root}/package.json")"
+  if [ -z "$local_ver" ]; then
+    local_ver="$(read_json_version_from_file "${repo_root}/plugin.json")"
+  fi
+  if [ -d "${repo_root}/.git" ] && command -v git >/dev/null 2>&1; then
+    local_sha="$(git_short_commit "$repo_root" "HEAD")"
+  fi
+  local_label="$(format_version_label "$local_ver" "$local_sha")"
+  UPDATE_BEFORE_LABEL="$local_label"
+  if [ -f "${AGY_DIR}/ui-extension/manifest.json" ]; then
+    deployed_ver="$(read_json_version_from_file "${AGY_DIR}/ui-extension/manifest.json")"
+  fi
+
+  local fetch_ok=0 upstream_ref="" remote_ver="" remote_sha="" remote_label="未知" behind_count=0
+  if [ -d "${repo_root}/.git" ] && command -v git >/dev/null 2>&1; then
+    if git -C "${repo_root}" fetch --quiet 2>/dev/null; then
+      fetch_ok=1
+    fi
+    upstream_ref="$(git -C "${repo_root}" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+    if [ -z "$upstream_ref" ] && git -C "${repo_root}" rev-parse --verify origin/main >/dev/null 2>&1; then
+      upstream_ref="origin/main"
+    fi
+    if [ -n "$upstream_ref" ]; then
+      remote_sha="$(git_short_commit "$repo_root" "$upstream_ref")"
+      local remote_pkg=""
+      remote_pkg="$(git -C "${repo_root}" show "${upstream_ref}:package.json" 2>/dev/null || true)"
+      remote_ver="$(read_json_version_from_text "$remote_pkg")"
+      remote_label="$(format_version_label "$remote_ver" "$remote_sha")"
+      local raw_behind=""
+      raw_behind="$(git -C "${repo_root}" rev-list --count "HEAD..${upstream_ref}" 2>/dev/null || true)"
+      case "$raw_behind" in
+        ''|*[!0-9]*) behind_count=0 ;;
+        *) behind_count="$raw_behind" ;;
+      esac
+    fi
+  fi
+
+  log "  本地仓库版本：${local_label}"
+  if [ -n "$deployed_ver" ]; then
+    log "  当前已部署版本：v${deployed_ver}"
+  fi
+  if [ "$remote_label" != "未知" ]; then
+    if [ "$behind_count" -gt 0 ]; then
+      log "  仓库最新版本：${remote_label}（落后 ${behind_count} 个提交）"
+    else
+      log "  仓库最新版本：${remote_label}"
+    fi
+  elif [ -d "${repo_root}/.git" ]; then
+    warn "未能获取远程仓库最新提交信息（网络受限或未配置远端分支），可选择基于本地代码继续同步。"
+  fi
+
+  local has_update=0
+  if [ "$behind_count" -gt 0 ]; then
+    has_update=1
+  elif [ -n "$remote_ver" ] && [ -n "$local_ver" ] && [ "$remote_ver" != "$local_ver" ]; then
+    has_update=1
+  elif [ -n "$deployed_ver" ] && [ -n "$local_ver" ] && [ "$deployed_ver" != "$local_ver" ]; then
+    has_update=1
+  fi
+
+  if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; then
+    local confirm_ans=""
+    if [ "$has_update" -eq 1 ]; then
+      printf '[agy-docker] 检测到新版本或待同步变更，是否立即更新？[Y/n]: '
+      read -r confirm_ans || confirm_ans=""
+      case "$confirm_ans" in
+        n|N|no|NO)
+          log "已取消更新，未做任何改动。"
+          UPDATE_CANCELLED=1
+          return 0
+          ;;
+      esac
+    elif [ "$fetch_ok" -eq 1 ]; then
+      log "当前已是最新版本：${local_label}"
+      printf '[agy-docker] 当前已是最新版本，是否仍要强制重新构建并同步？[y/N]: '
+      read -r confirm_ans || confirm_ans=""
+      case "$confirm_ans" in
+        y|Y|yes|YES) ;;
+        *)
+          log "已取消更新，未做任何改动。"
+          UPDATE_CANCELLED=1
+          return 0
+          ;;
+      esac
+    else
+      printf '[agy-docker] 未能连接远程仓库检查更新，是否基于当前本地代码重新构建并同步？[Y/n]: '
+      read -r confirm_ans || confirm_ans=""
+      case "$confirm_ans" in
+        n|N|no|NO)
+          log "已取消更新，未做任何改动。"
+          UPDATE_CANCELLED=1
+          return 0
+          ;;
+      esac
+    fi
+  fi
+
+  if [ -d "${repo_root}/.git" ] && command -v git >/dev/null 2>&1; then
+    log "update 场景：检测到源码仓库，正在尝试拉取最新代码（git pull --ff-only）..."
+    if ! git -C "${repo_root}" pull --ff-only; then
+      warn "git pull --ff-only 失败（本地修改或网络问题），将继续基于当前本地源码重新编译。"
+    fi
+  fi
+
+  log "update 场景：正在基于最新源码重新编译插件产物..."
+  resolve_bundle_dir "$repo_root"
+  BUNDLE_DIR="$BUILD_OUT_DIR"
+}
+
 cmd_enable_or_update() {
   check_host_arch
   prompt_proxy_if_needed
+  refresh_repo_for_update
+  if [ "$UPDATE_CANCELLED" -eq 1 ]; then
+    wait_for_exit_confirm
+    return 0
+  fi
   sync_bundle_files
   check_duplicate_ui_extension
   generate_dockerfile
@@ -1305,6 +1480,29 @@ cmd_enable_or_update() {
   fi
 
   verify_stack
+
+  if [ "$ACTION" = "update" ]; then
+    local after_ver="" after_sha="" after_label=""
+    if [ -n "$UPDATE_REPO_ROOT" ]; then
+      after_ver="$(read_json_version_from_file "${UPDATE_REPO_ROOT}/package.json")"
+      if [ -z "$after_ver" ]; then
+        after_ver="$(read_json_version_from_file "${UPDATE_REPO_ROOT}/plugin.json")"
+      fi
+      if [ -d "${UPDATE_REPO_ROOT}/.git" ] && command -v git >/dev/null 2>&1; then
+        after_sha="$(git_short_commit "$UPDATE_REPO_ROOT" "HEAD")"
+      fi
+    elif [ -f "${AGY_DIR}/ui-extension/manifest.json" ]; then
+      after_ver="$(read_json_version_from_file "${AGY_DIR}/ui-extension/manifest.json")"
+    fi
+    after_label="$(format_version_label "$after_ver" "$after_sha")"
+    log "================ 插件更新成功 ================"
+    if [ -n "$UPDATE_BEFORE_LABEL" ] && [ "$UPDATE_BEFORE_LABEL" != "$after_label" ]; then
+      log "更新成功！版本：${UPDATE_BEFORE_LABEL} -> ${after_label}（当前运行版本：${after_label}）"
+    else
+      log "更新成功！当前运行版本：${after_label}"
+    fi
+    wait_for_exit_confirm
+  fi
 }
 
 cmd_disable() {
