@@ -254,8 +254,50 @@ parse_args() {
 }
 
 COMPOSE_CMD=()
+UNWRITABLE_HOME_TMP=""
+# 飞牛 FnOS / 部分 NAS 的普通 SSH 账号（如 admin）存在 $HOME 目录不存在或无写权限的问题，
+# 导致 docker compose --build / buildx 创建 $HOME/.docker 时报 mkdir /home/admin: permission denied。
+# 当默认 Docker 配置目录不可写时，自动切到受退出清理保护的临时目录，不污染宿主机也不改写原配置。
+ensure_writable_docker_config() {
+  local need_fallback=0
+  local orig_cfg=""
+  if [ -n "${DOCKER_CONFIG:-}" ]; then
+    orig_cfg="$DOCKER_CONFIG"
+    if ! { [ -d "$orig_cfg" ] && [ -w "$orig_cfg" ]; } && ! mkdir -p "$orig_cfg" 2>/dev/null; then
+      need_fallback=1
+    fi
+  else
+    orig_cfg="${HOME:-}/.docker"
+    if [ -z "${HOME:-}" ] || { ! { [ -d "$orig_cfg" ] && [ -w "$orig_cfg" ]; } && ! mkdir -p "$orig_cfg" 2>/dev/null; }; then
+      need_fallback=1
+    fi
+  fi
+
+  if [ "$need_fallback" -eq 0 ]; then
+    return 0
+  fi
+
+  local tmp_docker_cfg=""
+  tmp_docker_cfg="$(mktemp -d 2>/dev/null || true)"
+  [ -n "$tmp_docker_cfg" ] || return 0
+  register_tmp_dir "$tmp_docker_cfg"
+  mkdir -p "${tmp_docker_cfg}/buildx" "${tmp_docker_cfg}/xdg-config" "${tmp_docker_cfg}/xdg-cache"
+  if [ -n "$orig_cfg" ] && [ -r "${orig_cfg}/config.json" ]; then
+    cp -f "${orig_cfg}/config.json" "${tmp_docker_cfg}/config.json" 2>/dev/null || true
+  fi
+  export DOCKER_CONFIG="$tmp_docker_cfg"
+  export BUILDX_CONFIG="${tmp_docker_cfg}/buildx"
+  export XDG_CONFIG_HOME="${tmp_docker_cfg}/xdg-config"
+  export XDG_CACHE_HOME="${tmp_docker_cfg}/xdg-cache"
+  if [ -z "${HOME:-}" ] || [ ! -d "${HOME}" ] || [ ! -w "${HOME}" ]; then
+    UNWRITABLE_HOME_TMP="$tmp_docker_cfg"
+  fi
+  hint "检测到当前账号默认 Docker 配置目录不可写（HOME=${HOME:-未设置}），已临时改用 ${DOCKER_CONFIG} 进行构建。"
+}
+
 detect_docker_tools() {
   command -v docker >/dev/null 2>&1 || die "未检测到 docker 命令，请在运行 Docker 的 NAS 宿主机执行本脚本。"
+  ensure_writable_docker_config
   if docker compose version >/dev/null 2>&1; then
     COMPOSE_CMD=(docker compose)
   elif command -v docker-compose >/dev/null 2>&1; then
@@ -903,6 +945,7 @@ build_bundle_in_container() {
   run_args+=(-v "${out_dir}:/out")
   run_args+=(-e "HOST_UID=$(id -u)")
   run_args+=(-e "HOST_GID=$(id -g)")
+  run_args+=(-e "NPM_CONFIG_UPDATE_NOTIFIER=false")
   if [ -n "$PROXY_URL" ]; then
     run_args+=(-e "HTTP_PROXY=${PROXY_URL}")
     run_args+=(-e "HTTPS_PROXY=${PROXY_URL}")
@@ -1542,10 +1585,17 @@ cmd_enable_or_update() {
   fi
 
   log "正在构建并叠加启动容器..."
-  "${COMPOSE_CMD[@]}" \
-    -f "$ORIG_COMPOSE" \
-    -f "${AGY_DIR}/docker-compose.agy.yml" \
-    up -d --build
+  if [ -n "$UNWRITABLE_HOME_TMP" ] && ! grep -Eq '\$\{?HOME\b' "$ORIG_COMPOSE" 2>/dev/null; then
+    HOME="$UNWRITABLE_HOME_TMP" "${COMPOSE_CMD[@]}" \
+      -f "$ORIG_COMPOSE" \
+      -f "${AGY_DIR}/docker-compose.agy.yml" \
+      up -d --build
+  else
+    "${COMPOSE_CMD[@]}" \
+      -f "$ORIG_COMPOSE" \
+      -f "${AGY_DIR}/docker-compose.agy.yml" \
+      up -d --build
+  fi
 
   # #11：update 场景必须显式重启容器。
   #
