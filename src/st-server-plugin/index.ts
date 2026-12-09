@@ -13,6 +13,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { writeJsonAtomicSync } from '../shared/atomic-fs.js';
 import {
   BRIDGE_MODEL,
   BRIDGE_V1_PATH,
@@ -773,45 +774,13 @@ function persistBridgeConfigFields(
   const dir = String(pluginDataDir ?? '').trim();
   if (!dir || !fields || typeof fields !== 'object') return false;
   const target = path.join(dir, BRIDGE_CONFIG_FILE_NAME);
-  const tempPath =
-    target +
-    '.' +
-    String(process.pid) +
-    '.' +
-    String(Date.now()) +
-    '.' +
-    crypto.randomBytes(6).toString('hex') +
-    '.tmp';
   const existing = readPluginDataJson(target) ?? {};
   const payload = { ...existing, ...fields };
   try {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2) + '\n', {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-    try {
-      fs.renameSync(tempPath, target);
-    } catch {
-      // Windows 上目标可能被短暂占用：退化为覆盖复制，绝不先删目标。
-      fs.copyFileSync(tempPath, target);
-    }
-    // rename / copy 之后补一次权限收紧：临时文件权限已带 0o600，这里兜住
-    // 「已存在的旧文件权限更宽松」的场景（chmod 在 Windows 上为 no-op）。
-    try {
-      fs.chmodSync(target, 0o600);
-    } catch {
-      // 权限收紧失败绝不阻断写入成功。
-    }
+    writeJsonAtomicSync(target, payload, { mode: 0o600, pretty: true });
     return true;
   } catch {
     return false;
-  } finally {
-    try {
-      fs.rmSync(tempPath, { force: true });
-    } catch {
-      // 临时文件清理失败绝不影响主链路。
-    }
   }
 }
 
@@ -1076,7 +1045,10 @@ export function isCrossSiteRequest(req: unknown): boolean {
   if (fetchSite === 'cross-site') return true;
 
   const origin = readHeader(req, 'origin');
-  if (!origin || origin.toLowerCase() === 'null') return false;
+  if (!origin) return false;
+  // 安全收口：`<iframe sandbox>`、`data:`、`file://` 等场景会携带 `Origin: null`，
+  // 缺失 `Sec-Fetch-Site` 时一律按跨站拒绝，防止沙箱 iframe 绕过 CSRF。
+  if (origin.toLowerCase() === 'null') return true;
 
   const requestHost = readHeader(req, 'host').toLowerCase();
   let originHost = '';
@@ -1155,6 +1127,28 @@ export const isLoopbackRemoteAddress = (req: unknown): boolean => {
   const ipv4 = address.startsWith('::ffff:') ? address.slice(7) : address;
   if (/^127\./.test(ipv4)) return true;
   return false;
+};
+
+/**
+ * 严格 Fail-Closed 本机回环判定（专供 `/v1/models`、`/v1/chat/completions` 安全门禁）。
+ *
+ * 与 {@link isLoopbackRemoteAddress}（兼顾 UI `remoteLan` 与既有无 socket 单元桩）
+ * 区分：当 `socket.remoteAddress` 与 `ip` 缺失或为空串时一律返回 `false`（拒绝），
+ * 杜绝异常半关闭 socket 触发 Fail-Open。
+ */
+export const isStrictLoopbackRemoteAddress = (req: unknown): boolean => {
+  const source = req as
+    | { socket?: { remoteAddress?: unknown }; ip?: unknown }
+    | null
+    | undefined;
+  const rawAddress = source?.socket?.remoteAddress ?? source?.ip;
+  if (typeof rawAddress !== 'string') return false;
+  const address = rawAddress.trim().toLowerCase();
+  if (!address) return false;
+  if (address === 'localhost') return true;
+  if (address === '::1' || address === '::ffff:127.0.0.1') return true;
+  const ipv4 = address.startsWith('::ffff:') ? address.slice(7) : address;
+  return /^127\./.test(ipv4);
 };
 
 /**
@@ -4114,6 +4108,25 @@ export async function init(router: RouterLike): Promise<void> {
   // Step 12B：20MB JSON Body（兼容 ST 全局 body-parser 与原始流式读取）。
   router.use(jsonBodyMiddleware(MAX_JSON_BODY_BYTES));
 
+  // 统一写路由 CSRF 中间件：覆盖所有非只读方法的 `/ui/*`、`/fresh-session`、
+  // `/arm-next-session` 路由，避免人工逐条挂载遗漏；不触碰 `/v1/*` 与 Hook 端点。
+  router.use((req: any, res: any, next?: (err?: unknown) => void) => {
+    const method = String(req?.method ?? 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+      const rawUrl = String(req?.path ?? req?.url ?? '');
+      const rawPath = (rawUrl.split('?')[0] ?? '').trim();
+      const pathname = rawPath.replace(/^\/api\/plugins\/[^/]+/, '') || '/';
+      if (
+        pathname.startsWith('/ui/') ||
+        pathname === '/fresh-session' ||
+        pathname === '/arm-next-session'
+      ) {
+        if (rejectCrossSite(req, res as BridgeResponseLike)) return;
+      }
+    }
+    if (typeof next === 'function') next();
+  });
+
   /* ------------------------------------------------------------------ *
    * 引擎模式热切换 API（永远可用，挂载在所有分支之前）
    * ------------------------------------------------------------------ */
@@ -5779,7 +5792,7 @@ export async function init(router: RouterLike): Promise<void> {
    */
   const handleV1Models = (req: any, res: any): void => {
     const bridgeRes = res as BridgeResponseLike;
-    if (!isLoopbackRemoteAddress(req)) {
+    if (!isStrictLoopbackRemoteAddress(req)) {
       sendJson(bridgeRes, 403, {
         error: { message: 'Loopback access only', type: 'access_denied' },
       });
@@ -5819,8 +5832,8 @@ export async function init(router: RouterLike): Promise<void> {
     const bridgeReq = req as BridgeRequestLike;
     const bridgeRes = res as BridgeResponseLike;
 
-    // 1) 非回环来源：无条件 403 `access_denied`（与门禁未开的 GATE_CLOSED 区分）。
-    if (!isLoopbackRemoteAddress(bridgeReq)) {
+    // 1) 非回环来源（严格 Fail-Closed）：无条件 403 `access_denied`（与门禁未开的 GATE_CLOSED 区分）。
+    if (!isStrictLoopbackRemoteAddress(bridgeReq)) {
       sendJson(bridgeRes, 403, {
         error: { message: 'Loopback access only', type: 'access_denied' },
       });

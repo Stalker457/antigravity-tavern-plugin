@@ -788,18 +788,52 @@ var Tool=window.__agyShellTools={
 })();\n`;
 }
 
-/** 严格校验仅允许打开本机 127.0.0.1 回环酒馆根地址，杜绝命令注入或任意跳转。 */
-export function isValidExternalTavernUrl(url: unknown): boolean {
-  return typeof url === 'string' && LOOPBACK_TAVERN_URL_PATTERN.test(url);
+/** 允许外部打开的安全 URL 字符集（严格 RFC3986，禁止空白与控制字符）。 */
+const SAFE_EXTERNAL_URL_CHARS = /^[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+$/;
+
+function normalizeAllowedRemoteOrigin(origin: unknown): string {
+  if (typeof origin !== 'string') return '';
+  const trimmed = origin.trim();
+  if (!trimmed || !/^https?:\/\/[^/?#\s]+$/i.test(trimmed)) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (parsed.username || parsed.password) return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
 }
 
-/** 使用系统默认浏览器打开本机酒馆地址（非阻塞、绝不挂起主进程）。 */
+/**
+ * 严格校验外部打开目标 URL：
+ * - 默认仅允许本机 `127.0.0.1:<port>/` 或 `127.0.0.1:<port>/?agy_takeover=1`；
+ * - 显式传入已配置的 `allowedRemoteOrigin` 时，白名单放行该远端源的 `/` 或 `/?agy_takeover=1`；
+ * - 拒绝任何空白、控制字符或未授权域名，杜绝开放跳转与命令注入。
+ */
+export function isValidExternalTavernUrl(
+  url: unknown,
+  allowedRemoteOrigin?: string,
+): boolean {
+  if (typeof url !== 'string' || !url || !SAFE_EXTERNAL_URL_CHARS.test(url)) {
+    return false;
+  }
+  if (LOOPBACK_TAVERN_URL_PATTERN.test(url)) return true;
+  const remoteOrigin = normalizeAllowedRemoteOrigin(allowedRemoteOrigin);
+  if (!remoteOrigin) return false;
+  return (
+    url === `${remoteOrigin}/` ||
+    url === `${remoteOrigin}/?${AGY_TAKEOVER_QUERY}`
+  );
+}
+
+/** 使用系统默认浏览器打开酒馆地址（非阻塞、绝不挂起主进程、Windows 绝不走 cmd.exe）。 */
 function openUrlInSystemBrowser(url: string): boolean {
-  if (!isValidExternalTavernUrl(url)) return false;
+  if (!isValidExternalTavernUrl(url, remoteStTarget?.origin)) return false;
   try {
     let child: ReturnType<typeof spawn>;
     if (process.platform === 'win32') {
-      child = spawn('cmd.exe', ['/c', 'start', '', url], {
+      child = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
@@ -960,7 +994,8 @@ function openExternal(btn) {
 	if (!url) return;
 	pauseAll('external');
 	if (btn) btn.disabled = true;
-	fetch('/_launcher/open-external', { method: 'POST', cache: 'no-store' })
+	var f = (window.sidecar && window.sidecar.fetch) || fetch;
+	f('/_launcher/open-external', { method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' }, body: '{}' })
 		.then(function (r) { if (!r.ok) throw 0; tip(btn, '已打开', '浏览器打开'); })
 		.catch(function () {
 			try { window.open(url, '_blank', 'noopener,noreferrer'); } catch (e) {}
@@ -3496,6 +3531,11 @@ function handlePanelStatePost(
     sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
     return;
   }
+  if (!verifyLauncherManagementAuth(req, { requireJsonContentType: true })) {
+    log('[_launcher/panel-state] 鉴权或 CSRF 校验失败（凭据已脱敏）。');
+    sendJson(res, 403, { ok: false, error: 'forbidden' });
+    return;
+  }
   void readJsonRequestBody(req).then((body) => {
     if (!body || typeof body.paused !== 'boolean') {
       sendJson(res, 400, { ok: false, error: 'invalid_body' });
@@ -3664,11 +3704,11 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
       sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
       return;
     }
-    if (!isLoopbackAddress(req.socket.remoteAddress)) {
+    if (!isLoopbackAddress(req.socket.remoteAddress) || isCrossSiteLauncherRequest(req)) {
       sendJson(res, 403, { ok: false, error: 'forbidden' });
       return;
     }
-    const uiToken = String(process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ?? '').trim();
+    const uiToken = resolveSidecarUiToken();
     const hasAgentApi = String(process.env.ANTIGRAVITY_AGENTAPI_EXE ?? '').trim().length > 0;
     const body = Buffer.from(buildPreloadScript(uiToken, hasAgentApi), 'utf8');
     res.writeHead(200, {
@@ -3780,12 +3820,9 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
  * 只在远端上游域名与本机可用时改写为远端源。
  */
 function buildExternalTakeoverUrlForRemote(): string {
-  const local = buildExternalTakeoverUrl(stPort);
-  if (!local) return '';
-  const remote = remoteStTarget?.origin ?? '';
-  // 仅当远端源可安全用于系统浏览器（http/https 且无凭据）时才切换目标。
-  if (!remote || !/^https?:\/\/[^/?#]+$/i.test(remote)) return local;
-  return `${remote}/${AGY_TAKEOVER_QUERY}`;
+  const remote = normalizeAllowedRemoteOrigin(remoteStTarget?.origin);
+  if (remote) return `${remote}/?${AGY_TAKEOVER_QUERY}`;
+  return buildExternalTakeoverUrl(stPort);
 }
 
 function handleOpenExternal(
@@ -3799,6 +3836,11 @@ function handleOpenExternal(
   }
   if (req.method !== 'POST') {
     sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+    return;
+  }
+  if (!verifyLauncherManagementAuth(req, { requireJsonContentType: true })) {
+    log('[_launcher/open-external] 鉴权或 CSRF 校验失败（凭据已脱敏）。');
+    sendJson(res, 403, { ok: false, error: 'forbidden' });
     return;
   }
   // 最高优先级直取主控：附带 `agy_takeover=1`（远端纯代理模式拼在 remoteStTarget.origin 上）。
@@ -4129,6 +4171,11 @@ async function handleDebugData(
     sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
     return;
   }
+  if (!verifyLauncherManagementAuth(req, { requireJsonContentType: false })) {
+    log('[_launcher/debug-data] 鉴权或 CSRF 校验失败（凭据已脱敏）。');
+    sendJson(res, 403, { ok: false, error: 'forbidden' });
+    return;
+  }
 
   let cid = '';
   let tail = 200;
@@ -4265,10 +4312,47 @@ function headerValueOf(
   return String(raw ?? '').trim();
 }
 
+/** 进程内兜底 Sidecar UI 令牌：宿主未注入环境变量时自动生成，避免匿名回环请求裸奔。 */
+const ephemeralSidecarUiToken = crypto.randomBytes(32).toString('hex');
+
+/** 解析当前有效的 Sidecar UI 令牌（优先宿主注入，缺失时回落进程内随机令牌）。 */
+function resolveSidecarUiToken(): string {
+  const injected = String(process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ?? '').trim();
+  return injected || ephemeralSidecarUiToken;
+}
+
+/** 判断请求是否携带跨站信号（`Sec-Fetch-Site` 或跨源/`null` `Origin`）。 */
+function isCrossSiteLauncherRequest(req: http.IncomingMessage): boolean {
+  const fetchSite = headerValueOf(req, 'sec-fetch-site').toLowerCase();
+  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+    return true;
+  }
+  const origin = headerValueOf(req, 'origin');
+  if (!origin) return false;
+  if (origin.toLowerCase() === 'null') return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return true;
+  }
+  if (parsed.protocol === 'plugin:') return false;
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return true;
+  const host = headerValueOf(req, 'host').toLowerCase();
+  if (!host) return true;
+  return parsed.host.toLowerCase() !== host;
+}
+
+/** 校验 `Content-Type` 是否为 `application/json`（允许携带 charset 参数）。 */
+function hasJsonContentType(req: http.IncomingMessage): boolean {
+  const contentType = headerValueOf(req, 'content-type').toLowerCase();
+  return /^application\/json(?:\s*;|$)/.test(contentType);
+}
+
 /** 校验本机回环 + bridgeSecret 或宿主注入的 x-sidecar-token（常量时间比较）。 */
 function verifyConversationTitleAuth(req: http.IncomingMessage): boolean {
   if (!isLoopbackAddress(req.socket.remoteAddress)) return false;
-  const sidecarToken = String(process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ?? '').trim();
+  const sidecarToken = resolveSidecarUiToken();
   const providedSidecarToken = headerValueOf(req, 'x-sidecar-token');
   if (sidecarToken && providedSidecarToken && verifyBridgeSecretToken(providedSidecarToken, sidecarToken)) {
     return true;
@@ -4278,6 +4362,25 @@ function verifyConversationTitleAuth(req: http.IncomingMessage): boolean {
     extractBearerToken(headerValueOf(req, 'authorization')) ||
     headerValueOf(req, 'x-agy-bridge-secret');
   return verifyBridgeSecretToken(provided, bridgeSecret);
+}
+
+/**
+ * Launcher 管理端点统一鉴权与防 CSRF 门禁（`panel-state` / `open-external` / `debug-data` / `debug-clear`）：
+ * 1. 严格回环 + 拒绝跨站 `Sec-Fetch-Site` 与跨站/`null` `Origin`；
+ * 2. POST 端点拒绝非 `application/json` 的 `Content-Type`（例如 `text/plain` 简单跨站请求）；
+ * 3. 强制要求 `x-sidecar-token` 或 `Bearer bridgeSecret` / `x-agy-bridge-secret` 凭据。
+ */
+function verifyLauncherManagementAuth(
+  req: http.IncomingMessage,
+  options: { requireJsonContentType?: boolean } = {},
+): boolean {
+  if (!isLoopbackAddress(req.socket.remoteAddress)) return false;
+  if (isCrossSiteLauncherRequest(req)) return false;
+  if (options.requireJsonContentType) {
+    const contentType = headerValueOf(req, 'content-type');
+    if (contentType && !hasJsonContentType(req)) return false;
+  }
+  return verifyConversationTitleAuth(req);
 }
 
 /* ------------------------------------------------------------------ *
@@ -7175,6 +7278,11 @@ async function handleDebugClear(
     sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
     return;
   }
+  if (!verifyLauncherManagementAuth(req, { requireJsonContentType: true })) {
+    log('[_launcher/debug-clear] 鉴权或 CSRF 校验失败（凭据已脱敏）。');
+    sendJson(res, 403, { ok: false, error: 'forbidden' });
+    return;
+  }
   drainRequestBody(req);
 
   // 与 {@link resolveBridgeUpstreamTarget} 同源判定：远端纯代理模式下同样可用。
@@ -7221,6 +7329,8 @@ interface LauncherServerOptions {
    * 密钥既不落盘也不进入任何响应体。
    */
   debugBridge?: DebugTransportOverride;
+  /** 可选远端酒馆代理目标 URL（隔离单测专用，生产恒由 `resolveRemoteStTarget` 解析）。 */
+  remoteStUrl?: string | null;
 }
 
 function createLauncherServer(options: LauncherServerOptions = {}): http.Server {
@@ -7239,6 +7349,20 @@ function createLauncherServer(options: LauncherServerOptions = {}): http.Server 
   if (options.bridgeSecret !== undefined) bridgeSecret = options.bridgeSecret;
   if (options.stReady !== undefined) status.stReady = options.stReady;
   if (options.debugBridge !== undefined) debugTransportOverride = options.debugBridge;
+  if (options.remoteStUrl !== undefined) {
+    const rawRemote = String(options.remoteStUrl ?? '').trim();
+    if (!rawRemote) {
+      remoteStTarget = null;
+    } else {
+      try {
+        const parsed = new URL(rawRemote);
+        remoteStTarget =
+          parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed : null;
+      } catch {
+        remoteStTarget = null;
+      }
+    }
+  }
   launcherStartedAtMs = Date.now();
   externalUrlOpener = options.openExternalUrl ?? openUrlInSystemBrowser;
 

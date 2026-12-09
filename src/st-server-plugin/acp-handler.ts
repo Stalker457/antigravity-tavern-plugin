@@ -34,6 +34,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeJsonAtomicSync } from '../shared/atomic-fs.js';
 import {
   DEFAULT_ACP_MODEL_ID,
   normalizeAcpContextUsage,
@@ -3590,32 +3591,13 @@ export class AcpChatEngine {
       if (!record || !record.sessionId) continue;
       data.states[key] = record;
     }
-    const tempPath =
-      this.diffStateFile +
-      '.' +
-      String(process.pid) +
-      '.' +
-      String(Date.now()) +
-      '.' +
-      crypto.randomBytes(6).toString('hex') +
-      '.tmp';
     try {
-      fs.mkdirSync(path.dirname(this.diffStateFile), { recursive: true });
-      fs.writeFileSync(tempPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
-      try {
-        fs.renameSync(tempPath, this.diffStateFile);
-      } catch {
-        // Windows 上目标可能被短暂占用：退化为覆盖复制，绝不先删目标。
-        fs.copyFileSync(tempPath, this.diffStateFile);
-      }
+      writeJsonAtomicSync(this.diffStateFile, data, {
+        mode: 0o600,
+        pretty: false,
+      });
     } catch (error) {
       this.log('warn', 'Diff 基线写入失败 code=' + describeErrorCode(error));
-    } finally {
-      try {
-        fs.rmSync(tempPath, { force: true });
-      } catch {
-        // 临时文件清理失败绝不影响回合。
-      }
     }
   }
 

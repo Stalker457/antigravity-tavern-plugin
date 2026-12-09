@@ -14,9 +14,9 @@
  *
  * 依赖纯度：仅 node:* 与本地相对模块，零第三方依赖。
  */
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeJsonAtomicSync } from '../shared/atomic-fs.js';
 import { AcpSessionManager } from '../acp-driver/index.js';
 import type {
   AcpCacheFreshnessInfo,
@@ -173,38 +173,13 @@ export function persistEngineMode(
   const next = normalizeEngineMode(mode);
   if (!dir || !next) return false;
   const target = path.join(dir, BRIDGE_CONFIG_FILE_NAME);
-  // P1-14：临时文件名必须带 pid + 时间 + 随机后缀，避免并发写互相覆盖；
-  // Windows 上 renameSync 可能因目标被短暂占用而失败，此时退化为覆盖复制
-  // （**绝不先删目标**），临时文件恒在 finally 清理。
-  const tempPath =
-    target +
-    '.' +
-    String(process.pid) +
-    '.' +
-    String(Date.now()) +
-    '.' +
-    crypto.randomBytes(6).toString('hex') +
-    '.tmp';
   const existing = readJsonObject(target) ?? {};
   const payload = { ...existing, engineMode: next };
   try {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
-    try {
-      fs.renameSync(tempPath, target);
-    } catch {
-      // Windows 上目标可能被短暂占用：退化为覆盖复制，绝不先删目标。
-      fs.copyFileSync(tempPath, target);
-    }
+    writeJsonAtomicSync(target, payload, { mode: 0o600, pretty: true });
     return true;
   } catch {
     return false;
-  } finally {
-    try {
-      fs.rmSync(tempPath, { force: true });
-    } catch {
-      // 临时文件清理失败绝不影响主链路。
-    }
   }
 }
 
@@ -248,35 +223,13 @@ export function persistCompatAssistantPrefill(
   const dir = String(pluginDataDir ?? '').trim();
   if (!dir) return false;
   const target = path.join(dir, BRIDGE_CONFIG_FILE_NAME);
-  const tempPath =
-    target +
-    '.' +
-    String(process.pid) +
-    '.' +
-    String(Date.now()) +
-    '.' +
-    crypto.randomBytes(6).toString('hex') +
-    '.tmp';
   const existing = readJsonObject(target) ?? {};
   const payload = { ...existing, [COMPAT_ASSISTANT_PREFILL_KEY]: enabled === true };
   try {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
-    try {
-      fs.renameSync(tempPath, target);
-    } catch {
-      // Windows 上目标可能被短暂占用：退化为覆盖复制，绝不先删目标。
-      fs.copyFileSync(tempPath, target);
-    }
+    writeJsonAtomicSync(target, payload, { mode: 0o600, pretty: true });
     return true;
   } catch {
     return false;
-  } finally {
-    try {
-      fs.rmSync(tempPath, { force: true });
-    } catch {
-      // 临时文件清理失败绝不影响主链路。
-    }
   }
 }
 
@@ -496,15 +449,6 @@ export function persistAcpPreferences(
   const dir = String(pluginDataDir ?? '').trim();
   if (!dir || !patch || typeof patch !== 'object') return false;
   const target = path.join(dir, BRIDGE_CONFIG_FILE_NAME);
-  const tempPath =
-    target +
-    '.' +
-    String(process.pid) +
-    '.' +
-    String(Date.now()) +
-    '.' +
-    crypto.randomBytes(6).toString('hex') +
-    '.tmp';
   const existing = readJsonObject(target) ?? {};
   const payload: Record<string, unknown> = { ...existing };
   if (typeof patch.compatAssistantPrefill === 'boolean') {
@@ -518,23 +462,10 @@ export function persistAcpPreferences(
     payload[ACP_KEEP_ALIVE_KEY] = normalizeAcpKeepAliveConfig(patch.acpKeepAlive);
   }
   try {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
-    try {
-      fs.renameSync(tempPath, target);
-    } catch {
-      // Windows 上目标可能被短暂占用：退化为覆盖复制，绝不先删目标。
-      fs.copyFileSync(tempPath, target);
-    }
+    writeJsonAtomicSync(target, payload, { mode: 0o600, pretty: true });
     return true;
   } catch {
     return false;
-  } finally {
-    try {
-      fs.rmSync(tempPath, { force: true });
-    } catch {
-      // 临时文件清理失败绝不影响主链路。
-    }
   }
 }
 

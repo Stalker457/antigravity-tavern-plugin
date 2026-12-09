@@ -1215,7 +1215,11 @@ function refresh(background) {
   try {
     var init = { cache: 'no-store' };
     if (controller) init.signal = controller.signal;
-    fetch(url, init)
+    var fetchFn =
+      window.sidecar && typeof window.sidecar.fetch === 'function'
+        ? window.sidecar.fetch
+        : fetch;
+    fetchFn(url, init)
       .then(function (res) { return res.ok ? res.json() : null; })
       .then(function (json) {
         if (json && json.unchanged === true) {
@@ -1929,7 +1933,16 @@ function clearBuffers(button) {
       button.disabled = false;
     }, 1200);
   };
-  fetch('/_launcher/debug-clear', { method: 'POST', cache: 'no-store' })
+  var fetchFn =
+    window.sidecar && typeof window.sidecar.fetch === 'function'
+      ? window.sidecar.fetch
+      : fetch;
+  fetchFn('/_launcher/debug-clear', {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  })
     .then(function (res) { return res.ok ? res.json() : null; })
     .then(function (json) {
       restore(json && json.cleared ? '已清空' : '已尝试');

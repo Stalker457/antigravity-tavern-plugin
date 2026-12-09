@@ -14,6 +14,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeTextAtomicSync } from '../shared/atomic-fs.js';
 
 const CUSTOM_KEY = 'api_key_custom';
 const SECRET_LABEL = 'Antigravity Tavern Bridge';
@@ -111,42 +112,11 @@ function isBridgeEntry(entry: unknown): entry is JsonObject {
   return isJsonObject(entry) && entry.label === SECRET_LABEL;
 }
 
-/** 可安全就地覆盖的错误码（Windows 上 rename 覆盖既有文件会报这三种）。 */
-const ATOMIC_OVERWRITE_CODES = new Set(['EEXIST', 'EPERM', 'EACCES', 'ENOTEMPTY']);
-
 /**
- * 原子写入：先写唯一临时文件，再 rename 覆盖；rename 不被允许时就地复制。
- *
- * P0-2：
- * - 临时文件名带 `pid + Date.now() + 随机后缀`，同进程并发写入绝不互相覆盖；
- * - `renameSync` 失败时**绝不先 `rmSync(target)`**（删除空窗内二次失败即丢文件），
- *   改为 `copyFileSync(temp, target)` 就地覆盖；
- * - `finally` 中始终安全清理临时文件。
+ * 原子写入：先写唯一临时文件并收紧至 0o600，再 rename 覆盖；rename 不被允许时就地复制。
  */
 function writeAtomic(target: string, contents: string): void {
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  const temp = `${target}.${process.pid}.${Date.now()}.${crypto
-    .randomBytes(6)
-    .toString('hex')}.tmp`;
-  fs.writeFileSync(temp, contents, 'utf8');
-  try {
-    try {
-      fs.renameSync(temp, target);
-      return;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code ?? '';
-      if (!ATOMIC_OVERWRITE_CODES.has(code)) throw error;
-      // 就地覆盖：目标文件要么被完整替换，要么保持原样，绝不出现删除空窗。
-      fs.copyFileSync(temp, target);
-      return;
-    }
-  } finally {
-    try {
-      fs.rmSync(temp, { force: true });
-    } catch {
-      // 临时文件清理失败绝不影响主流程（绝不覆盖真实错误）。
-    }
-  }
+  writeTextAtomicSync(target, contents, { mode: 0o600 });
 }
 
 /**
