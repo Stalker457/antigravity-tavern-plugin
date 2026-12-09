@@ -195,6 +195,12 @@ export interface AcpUsageLedgerRecord {
   contextUsed: number | null;
   contextSize: number | null;
   cacheHitRate: number | null;
+  /** 本轮发送模式（增量续接 / 全量重发）；旧账本缺失时为 undefined。 */
+  turnMode?: 'incremental' | 'full';
+  /** 本轮是否发生会话新建 / 换新 / 自动洗白 / 无状态重建；旧账本缺失时为 undefined。 */
+  sessionRecreated?: boolean;
+  /** 本轮是否在同会话内发生前缀改写（切预设 / 改旧楼分叉）；旧账本缺失时为 undefined。 */
+  prefixChanged?: boolean;
 }
 
 /** 用量趋势图单个时间桶。 */

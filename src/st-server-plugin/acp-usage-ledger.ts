@@ -1336,16 +1336,26 @@ export function buildUsageOverview(
  * 方案 C：距上轮间隔 / 本机账本自适应缓存保鲜估算（纯函数）
  * ------------------------------------------------------------------ */
 
-/** 缓存保鲜实测样本的有效下限（秒）：太小会被噪声淹没，太大则等于放弃标定。 */
+/** 缓存保鲜实测样本的有效下限（秒）：低于 2 分钟的失缓不可能是正常超时，估算下限亦不低于此值。 */
 const FRESHNESS_GAP_MIN_SEC = 120;
 /** 缓存保鲜实测样本的有效上限（秒）：超过 2 小时的「间隔」几乎不可能真的命中缓存。 */
 const FRESHNESS_GAP_MAX_SEC = 7200;
 /** 有效样本要求的最小输入体量（低于它缓存命中率没有统计意义）。 */
 const FRESHNESS_MIN_TOTAL_INPUT_TOKENS = 5000;
-/** 判定「掉缓存」的命中率上限。 */
+/** 判定「疑似失缓」的命中率上限。 */
 const FRESHNESS_DROP_HIT_RATE = 0.15;
-/** 判定「保住缓存」的命中率下限。 */
-const FRESHNESS_HELD_HIT_RATE = 0.5;
+/** 判定「稳定命中缓存」的命中率下限（与酒馆实测常规 ≥70% 命中规律对齐）。 */
+const FRESHNESS_HELD_HIT_RATE = 0.7;
+/** 上一轮被认定为「已热缓存态」的最低命中率（避免冷启动或半残态误判为掉缓存）。 */
+const FRESHNESS_PREV_WARM_HIT_RATE = 0.5;
+/** 同会话续接允许的最低输入保留比（低于 75% 视为删楼 / 截断 / 上下文骤降，非超时失缓）。 */
+const FRESHNESS_MIN_INPUT_RETENTION_RATIO = 0.75;
+/** 确认「中长间隔稳定安全上界」所需的最少高间隔命中样本数。 */
+const FRESHNESS_PROVEN_BAND_MIN_HELD = 2;
+/** 确认「中长间隔稳定安全上界」的最低命中占比（大多数时间能稳定命中）。 */
+const FRESHNESS_PROVEN_BAND_HOLD_RATE = 0.65;
+/** 检验候选安全上界 T 时的中长间隔下界比例（[0.25*T, T] 避开日常秒回噪音）。 */
+const FRESHNESS_PROVEN_BAND_LOWER_RATIO = 0.25;
 /** 相邻样本间隔超过 24 小时的异常样本直接忽略。 */
 const FRESHNESS_MAX_OBSERVED_GAP_SEC = 86_400;
 
@@ -1400,33 +1410,109 @@ function normalizeLastTurnAt(value: unknown): number | null {
   return Math.trunc(numeric);
 }
 
+/** 计算相邻两轮的真实空闲间隔（秒）：优先扣除本轮生成耗时，避免长生成拉偏。 */
+function computeObservedIdleGapSec(
+  prev: AcpUsageLedgerRecord,
+  curr: AcpUsageLedgerRecord,
+): number {
+  const wallGapMs = Number(curr.ts) - Number(prev.ts);
+  if (!Number.isFinite(wallGapMs) || wallGapMs <= 0) return 0;
+  const currElapsedMs = nonNegativeInt(curr.elapsedMs);
+  const effectiveMs =
+    currElapsedMs > 0 && currElapsedMs < wallGapMs
+      ? wallGapMs - currElapsedMs
+      : wallGapMs;
+  return effectiveMs / 1000;
+}
+
 /**
- * 方案 C：基于本机脱敏账本，自适应估算某模型的缓存保鲜时长。
+ * 找出本机实测中「中长间隔仍保持大多数命中」的最高安全上界（秒）。
+ *
+ * 思路：从高到低枚举实测命中间隔 `T`，检视 `[0.25*T, T]` 这一中长间隔带内：
+ * - 至少有 2 次稳定命中（避免单次偶然超长命中虚抬）；
+ * - 命中占比 >= 65%（大多数时候都能稳稳命中，而非密集过期）。
+ * 凡是严格低于该已验证安全上界的偶发短间隔失缓，视为上游抖动 / 非超时噪声。
+ */
+function findProvenSafeHeldSec(
+  sortedHeld: readonly number[],
+  sortedDrops: readonly number[],
+): number {
+  if (sortedHeld.length < FRESHNESS_PROVEN_BAND_MIN_HELD) return 0;
+  for (let i = sortedHeld.length - 1; i >= 0; i -= 1) {
+    const candidate = sortedHeld[i] ?? 0;
+    if (candidate <= 0) continue;
+    const bandLow = candidate * FRESHNESS_PROVEN_BAND_LOWER_RATIO;
+    let heldInBand = 0;
+    for (const h of sortedHeld) {
+      if (h >= bandLow && h <= candidate) heldInBand += 1;
+    }
+    if (heldInBand < FRESHNESS_PROVEN_BAND_MIN_HELD) continue;
+    let dropsInBand = 0;
+    for (const d of sortedDrops) {
+      if (d >= bandLow && d <= candidate) dropsInBand += 1;
+    }
+    const bandHoldRate = heldInBand / (heldInBand + dropsInBand);
+    if (bandHoldRate >= FRESHNESS_PROVEN_BAND_HOLD_RATE) {
+      return candidate;
+    }
+  }
+  return 0;
+}
+
+/**
+ * 在真实超时下界 `dropBound` 与已验证稳定命中上界 `safeAnchor` 之间收敛安全时间（秒）。
+ *
+ * 核心原则：
+ * - `dropBound` 只是上界约束，绝不能因单次超长离开（如隔 2 小时掉缓存）而把安全时间虚抬；
+ * - 若有实测稳定命中 `safeAnchor`，结果不低于 `safeAnchor` 且不超过 `dropBound`；
+ * - 若平时只聊短间隔、仅在远大于参考期时掉过缓存，不把模型参考期误拉低；
+ * - 若从未观测到高命中，仅用 `dropBound` 收紧上界，绝不反抬参考期。
+ */
+function convergeSafeTtlWithDropBound(
+  dropBound: number,
+  safeAnchor: number,
+  reference: number | null,
+): number {
+  const cap = Math.floor(dropBound * 0.85);
+  if (safeAnchor > 0) {
+    const refFloor = reference !== null ? Math.min(cap, reference) : 0;
+    return Math.min(dropBound, Math.max(safeAnchor, refFloor));
+  }
+  if (reference !== null) {
+    return Math.min(cap, reference);
+  }
+  return cap;
+}
+
+/**
+ * 方案 C：基于本机脱敏账本，自适应估算某模型的缓存安全保鲜时长。
  *
  * 数据来源只读（`acp-usage-ledger.json` 已加载到内存的 `records`），整套算法
  * **零 IO、绝不写盘、绝不发起任何网络 / 子进程调用**。
  *
- * 算法（严格按优先级短路）：
- * 1. 反序列化后按 `modelId` 归一化筛出同模型记录，按 `ts` 升序；
- * 2. 相邻且 `shortSessionId` 非空且相同的样本对，取间隔
- *    `gapSec = (curr.ts - prev.ts) / 1000`（忽略 `<= 0` 或 `> 86400` 的异常值）；
- * 3. 仅当双方输入体量都 `>= 5000` 时才算有效样本：
- *    - 命中掉缓存条件（`curr.cachedReadTokens === 0`、或 `currHitRate < 0.15`）：
- *      - 上一轮已热（`prev.cachedReadTokens > 0`）→ 确认为真实掉缓存，计入 `dropGaps`；
- *      - 上一轮是首轮冷启动（`prev.cachedReadTokens === 0`，服务端尚未完成前缀缓存晋升）：
- *        仅当参考保鲜期非空且 `gapSec > reference`（间隔已明确超过参考期）时才计入
- *        `dropGaps`；否则判定为冷启动假样本，**不计入 `dropGaps` 也不增加 `sampleCount`**；
- *    - 命中保住条件（`currHitRate >= 0.50`）→ 无论上一轮是否冷启动都计入 `heldGaps`
- *      （本轮命中即证明缓存已热且确实保住了该间隔）；
- * 4. 标定：
- *    - `dropGaps.length >= 2` → 取第 25 百分位（保守偏小），夹取 `[120, 7200]`，
- *      `ttlSource = 'measured'`；
- *    - `dropGaps.length === 1 && heldGaps.length >= 2` → 取「掉缓存间隔」与
- *      「最大保住间隔」之间的保守折中，夹取后 `ttlSource = 'measured'`；
- *    - `heldGaps.length >= 3` → 用实测最大保住间隔抬升到至少参考值（上限 7200），
- *      `ttlSource = 'measured'`；
- *    - 参考值非空 → `ttlSource = 'reference'`；
- *    - 否则 → `estimatedTtlSec = null`，`ttlSource = 'unknown'`。
+ * 算法：
+ * 1. 按 `modelId` 归一化筛出同模型记录，按 `(ts, id)` 升序；
+ * 2. 仅取同会话（`shortSessionId` 非空且相同）且同聊天（`chatLabel` 不冲突）的相邻对，
+ *    并显式剔除换新/重建（`sessionRecreated`）、全量重发（`turnMode === 'full'`）与
+ *    前缀改写（`prefixChanged`）回合；
+ * 3. 间隔取扣除本轮生成耗时后的真实空闲间隔（忽略 `<= 0` 或 `> 86400`），且双方总输入
+ *    体量均 `>= 5000`；
+ * 4. 三态分类：
+ *    - 命中（`currHitRate >= 0.70`）→ 计入 `heldGaps`；
+ *    - 候选超时失缓（`currCached === 0` 或 `currHitRate < 0.15`）：
+ *      必须同时满足：间隔 `>= 120s`（2 分钟内偶发失缓不算超时）、输入未骤降
+ *      （`currTotalIn >= prevTotalIn * 0.75`，排除删楼/截断），且上一轮已热
+ *      （`prevCached > 0 && prevHitRate >= 0.50`）或冷启动间隔明确超过参考期；
+ *    - 灰区（`0.15 <= currHitRate < 0.70`）→ 忽略；
+ * 5. 多数派抗噪：用 {@link findProvenSafeHeldSec} 求出中长间隔已验证安全上界
+ *    `provenSafeHeld`，剔除所有 `< provenSafeHeld` 的偶发短间隔失缓噪声，得到
+ *    真实超时样本 `validDrops`；
+ * 6. 标定：
+ *    - `validDrops.length >= 2` → 取真实超时第 25 百分位，并与低于它的稳定命中上界折中；
+ *    - `validDrops.length === 1 && heldGaps.length >= 2` → 在真实超时与稳定命中上界间保守折中；
+ *    - `validDrops.length === 0 && heldGaps.length >= 3` → 以 `provenSafeHeld`（无则次大值，
+ *      防单点极值虚高）抬升参考值；
+ *    - 其余回落模型参考值或 `unknown`。
  *
  * @param records 账本记录（只读，绝不修改调用方数据）。
  * @param modelId 当前真实生效的模型 ID。
@@ -1447,11 +1533,10 @@ export function computeModelCacheFreshness(
       return String(record.modelId ?? '').trim().toLowerCase() === wantedModel;
     })
     .filter((record) => Number.isFinite(Number(record.ts)) && Number(record.ts) > 0)
-    .sort((left, right) => Number(left.ts) - Number(right.ts));
+    .sort((left, right) => Number(left.ts) - Number(right.ts) || Number(left.id) - Number(right.id));
 
-  const dropGaps: number[] = [];
+  const rawDropGaps: number[] = [];
   const heldGaps: number[] = [];
-  let sampleCount = 0;
 
   for (let index = 1; index < sameModel.length; index += 1) {
     const prev = sameModel[index - 1];
@@ -1461,69 +1546,116 @@ export function computeModelCacheFreshness(
     const currSession = String(curr.shortSessionId ?? '').trim();
     // 只统计「同一会话内相邻两轮」：跨会话的间隔无法反映前缀缓存是否存活。
     if (!prevSession || !currSession || prevSession !== currSession) continue;
-    const gapSec = (Number(curr.ts) - Number(prev.ts)) / 1000;
+
+    // 跨聊天标签（例如角色/聊天切换）一律剔除，绝不当作同对话超时。
+    const prevChat = String(prev.chatLabel ?? '').trim();
+    const currChat = String(curr.chatLabel ?? '').trim();
+    if (
+      prevChat &&
+      currChat &&
+      prevChat !== UNNAMED_CHAT_LABEL &&
+      currChat !== UNNAMED_CHAT_LABEL &&
+      prevChat !== currChat
+    ) {
+      continue;
+    }
+
+    // 显式非超时标记：换新 / 洗白 / 无状态重建 / 全量重发 / 前缀改写，一律剔除。
+    if (
+      curr.sessionRecreated === true ||
+      curr.turnMode === 'full' ||
+      curr.prefixChanged === true
+    ) {
+      continue;
+    }
+
+    const gapSec = computeObservedIdleGapSec(prev, curr);
     if (!Number.isFinite(gapSec) || gapSec <= 0) continue;
     if (gapSec > FRESHNESS_MAX_OBSERVED_GAP_SEC) continue;
 
-    const prevTotalIn = nonNegativeInt(prev.inputTokens) + nonNegativeInt(prev.cachedReadTokens);
-    const currTotalIn = nonNegativeInt(curr.inputTokens) + nonNegativeInt(curr.cachedReadTokens);
+    const prevCached = nonNegativeInt(prev.cachedReadTokens);
+    const currCached = nonNegativeInt(curr.cachedReadTokens);
+    const prevTotalIn = nonNegativeInt(prev.inputTokens) + prevCached;
+    const currTotalIn = nonNegativeInt(curr.inputTokens) + currCached;
     if (prevTotalIn < FRESHNESS_MIN_TOTAL_INPUT_TOKENS) continue;
     if (currTotalIn < FRESHNESS_MIN_TOTAL_INPUT_TOKENS) continue;
 
-    const currHitRate = nonNegativeInt(curr.cachedReadTokens) / currTotalIn;
-    const currCachedHardZero = nonNegativeInt(curr.cachedReadTokens) === 0;
-    // 上一轮已命中过缓存（热态）才可能是「真的掉缓存」；上一轮是首轮冷启动
-    // （服务端尚未完成前缀缓存晋升）时，本轮未命中不能证明缓存已经失效。
-    const prevWasWarm = nonNegativeInt(prev.cachedReadTokens) > 0;
+    const currHitRate = currCached / currTotalIn;
+    const currCachedHardZero = currCached === 0;
+
+    if (currHitRate >= FRESHNESS_HELD_HIT_RATE) {
+      heldGaps.push(gapSec);
+      continue;
+    }
 
     if (currCachedHardZero || currHitRate < FRESHNESS_DROP_HIT_RATE) {
+      // 极短间隔（< 2 分钟）的失缓不可能是正常前缀缓存超时，直接当偶发抖动忽略。
+      if (gapSec < FRESHNESS_GAP_MIN_SEC) continue;
+      // 输入体量骤降 >25%（如删楼 / 截断 / 切短上下文），属于非超时前缀变化，剔除。
+      if (currTotalIn < prevTotalIn * FRESHNESS_MIN_INPUT_RETENTION_RATIO) continue;
+
+      const prevHitRate = prevCached / prevTotalIn;
+      const prevWasWarm = prevCached > 0 && prevHitRate >= FRESHNESS_PREV_WARM_HIT_RATE;
       if (prevWasWarm) {
-        sampleCount += 1;
-        dropGaps.push(gapSec);
+        rawDropGaps.push(gapSec);
         continue;
       }
       // 冷启动样本：只有间隔已明确超过模型参考保鲜期，才视为真实的掉缓存证据。
       if (reference !== null && gapSec > reference) {
-        sampleCount += 1;
-        dropGaps.push(gapSec);
+        rawDropGaps.push(gapSec);
       }
-      // 其余冷启动样本一律丢弃：不计入 dropGaps，也不增加 sampleCount。
-      continue;
-    }
-
-    if (currHitRate >= FRESHNESS_HELD_HIT_RATE) {
-      sampleCount += 1;
-      heldGaps.push(gapSec);
     }
   }
 
-  const sortedDrops = dropGaps.slice().sort((a, b) => a - b);
+  const sortedRawDrops = rawDropGaps.slice().sort((a, b) => a - b);
   const sortedHeld = heldGaps.slice().sort((a, b) => a - b);
   const maxHeld = sortedHeld.length > 0 ? sortedHeld[sortedHeld.length - 1]! : 0;
+
+  // 多数派抗噪：低于已验证稳定安全上界的偶发短间隔失缓视为噪声，不参与拉低 TTL。
+  const provenSafeHeld = findProvenSafeHeldSec(sortedHeld, sortedRawDrops);
+  const sortedDrops =
+    provenSafeHeld > 0
+      ? sortedRawDrops.filter((gap) => gap >= provenSafeHeld)
+      : sortedRawDrops;
+  const sampleCount = sortedHeld.length + sortedDrops.length;
 
   let estimatedTtlSec: number | null = null;
   let ttlSource: AcpCacheTtlSource = 'unknown';
 
   if (sortedDrops.length >= 2) {
-    // 至少 2 次明确掉缓存：取第 25 百分位（保守偏小），避免把 TTL 估得过于乐观。
-    estimatedTtlSec = clampFreshnessSec(percentile(sortedDrops, 0.25));
+    // 至少 2 次真实超时：取第 25 百分位作为超时下界，并结合已验证稳定命中上界收敛。
+    const dropBound = percentile(sortedDrops, 0.25);
+    const heldBelowDrop = sortedHeld.filter((gap) => gap <= dropBound);
+    const maxHeldBelow =
+      heldBelowDrop.length > 0 ? heldBelowDrop[heldBelowDrop.length - 1]! : 0;
+    const safeAnchor =
+      provenSafeHeld > 0 && provenSafeHeld <= dropBound ? provenSafeHeld : maxHeldBelow;
+    estimatedTtlSec = clampFreshnessSec(
+      convergeSafeTtlWithDropBound(dropBound, safeAnchor, reference),
+    );
     ttlSource = 'measured';
   } else if (sortedDrops.length === 1 && sortedHeld.length >= 2) {
-    // 只有 1 次掉缓存实测：在「掉缓存间隔」与「最大保住间隔」之间保守折中。
+    // 只有 1 次真实超时：以该超时作为上界约束，贴近已验证稳定保住上界收敛。
     const drop = sortedDrops[0]!;
     const heldBelowDrop = sortedHeld.filter((gap) => gap < drop);
     const maxHeldBelowDrop =
       heldBelowDrop.length > 0 ? heldBelowDrop[heldBelowDrop.length - 1]! : 0;
-    const conservative =
-      maxHeldBelowDrop > 0
-        ? Math.min(drop, Math.max(maxHeldBelowDrop, Math.floor((drop + maxHeldBelowDrop) / 2)))
-        : Math.min(drop, Math.floor(drop * 0.75));
-    estimatedTtlSec = clampFreshnessSec(conservative);
+    const anchorHeld =
+      provenSafeHeld > 0 && provenSafeHeld < drop ? provenSafeHeld : maxHeldBelowDrop;
+    estimatedTtlSec = clampFreshnessSec(
+      convergeSafeTtlWithDropBound(drop, anchorHeld, reference),
+    );
     ttlSource = 'measured';
-  } else if (heldGaps.length >= 3 && maxHeld > 0) {
-    // 从未观测到掉缓存、但已连续 3 次以上保住：用实测最大保住间隔抬升参考值。
+  } else if (sortedHeld.length >= 3 && maxHeld > 0) {
+    // 从未观测到真实超时（或偶发短时失缓均已被证伪），且已有 >=3 次高命中：
+    // 优先采用有多数派支撑的 provenSafeHeld；否则取次大值防止单次孤立极值虚高。
+    const secondMaxHeld = sortedHeld[sortedHeld.length - 2] ?? maxHeld;
+    const measuredHeldSec = provenSafeHeld > 0 ? provenSafeHeld : secondMaxHeld;
     const base = reference ?? 0;
-    estimatedTtlSec = Math.min(7200, Math.max(base, Math.floor(maxHeld)));
+    estimatedTtlSec = Math.min(
+      FRESHNESS_GAP_MAX_SEC,
+      Math.max(base, Math.floor(measuredHeldSec)),
+    );
     ttlSource = 'measured';
   } else if (reference !== null) {
     estimatedTtlSec = reference;
@@ -1557,6 +1689,9 @@ export interface AppendAcpUsageInput {
   elapsedMs?: number;
   contextUsed?: number | null;
   contextSize?: number | null;
+  turnMode?: 'incremental' | 'full';
+  sessionRecreated?: boolean;
+  prefixChanged?: boolean;
 }
 
 /** {@link createAcpUsageLedger} 的选项。 */
@@ -1854,6 +1989,12 @@ function normalizeStoredRecord(raw: unknown): AcpUsageLedgerRecord | null {
   if (id === null) return null;
   const ts = Number(record.ts);
   if (!Number.isFinite(ts) || ts <= 0) return null;
+  const turnMode =
+    record.turnMode === 'incremental' || record.turnMode === 'full'
+      ? record.turnMode
+      : undefined;
+  const sessionRecreated = record.sessionRecreated === true ? true : undefined;
+  const prefixChanged = record.prefixChanged === true ? true : undefined;
   return {
     id,
     ts: Math.trunc(ts),
@@ -1873,6 +2014,9 @@ function normalizeStoredRecord(raw: unknown): AcpUsageLedgerRecord | null {
     contextUsed: nullablePositiveNumber(record.contextUsed),
     contextSize: nullablePositiveNumber(record.contextSize),
     cacheHitRate: nullableRate(record.cacheHitRate),
+    ...(turnMode ? { turnMode } : {}),
+    ...(sessionRecreated ? { sessionRecreated: true } : {}),
+    ...(prefixChanged ? { prefixChanged: true } : {}),
   };
 }
 
@@ -2044,6 +2188,12 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
           thoughtTokens;
     const elapsedMs = nonNegativeInt(source.elapsedMs);
     const generationMs = nullablePositiveNumber(source.generationMs);
+    const turnMode =
+      source.turnMode === 'incremental' || source.turnMode === 'full'
+        ? source.turnMode
+        : undefined;
+    const sessionRecreated = source.sessionRecreated === true ? true : undefined;
+    const prefixChanged = source.prefixChanged === true ? true : undefined;
     const record: AcpUsageLedgerRecord = {
       id: nextId,
       ts,
@@ -2068,6 +2218,9 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
       contextUsed: nullablePositiveNumber(source.contextUsed),
       contextSize: nullablePositiveNumber(source.contextSize),
       cacheHitRate: computeCacheHitRate(inputTokens, cachedReadTokens),
+      ...(turnMode ? { turnMode } : {}),
+      ...(sessionRecreated ? { sessionRecreated: true } : {}),
+      ...(prefixChanged ? { prefixChanged: true } : {}),
     };
     nextId += 1;
     records.push(record);

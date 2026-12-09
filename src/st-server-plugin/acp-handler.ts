@@ -2941,6 +2941,11 @@ export class AcpChatEngine {
           modelId,
           elapsedMs,
           sessionId: ensuredSessionId,
+          turnMode: diff.mode,
+          sessionRecreated: recreated || preTurnReset,
+          prefixChanged:
+            diff?.stats?.presetSwitched === true ||
+            Number(diff?.stats?.divergenceDepth ?? 0) > 0,
         });
         this.recordTurnSuccessLog(modelId, diff, result, elapsedMs, ensuredSessionId, true);
         recordDebugTurnEnd({
@@ -3012,6 +3017,11 @@ export class AcpChatEngine {
         modelId,
         elapsedMs,
         sessionId: ensuredSessionId,
+        turnMode: diff.mode,
+        sessionRecreated: recreated || preTurnReset,
+        prefixChanged:
+          diff?.stats?.presetSwitched === true ||
+          Number(diff?.stats?.divergenceDepth ?? 0) > 0,
       });
       this.recordTurnSuccessLog(modelId, diff, result, elapsedMs, ensuredSessionId, false);
       recordDebugTurnEnd({
@@ -4637,6 +4647,9 @@ export class AcpChatEngine {
     modelId: string;
     elapsedMs: number;
     sessionId: string;
+    turnMode?: 'incremental' | 'full';
+    sessionRecreated?: boolean;
+    prefixChanged?: boolean;
   }): void {
     const ledger = this.usageLedger;
     if (!ledger) return;
@@ -4689,6 +4702,11 @@ export class AcpChatEngine {
         elapsedMs: timeOrNull(result.elapsedMs) ?? input.elapsedMs,
         contextUsed: contextUsage ? contextUsage.used : null,
         contextSize: contextUsage ? contextUsage.size : null,
+        ...(input.turnMode === 'incremental' || input.turnMode === 'full'
+          ? { turnMode: input.turnMode }
+          : {}),
+        ...(input.sessionRecreated === true ? { sessionRecreated: true } : {}),
+        ...(input.prefixChanged === true ? { prefixChanged: true } : {}),
       });
     } catch {
       // 记账失败绝不影响回合（账本异常一律降级为静默）。
