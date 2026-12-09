@@ -31,28 +31,32 @@
 6. 不要替我登录 Google 账号。装好后把酒馆访问地址给我，我自己在浏览器里点「网页登录」。
 ```
 
-### 方式二：手动一行命令安装
+### 方式二：手动一行命令（安装 / 启停 / 更新 / 卸载全在一个菜单里）
 
-#### Windows（PowerShell）
+> 不需要提前 `git clone`，也不需要记住插件装在哪个目录——在**任意目录**打开对应系统的终端，粘贴下面的一条命令即可弹出交互式数字菜单，按提示输入数字完成安装、启停、更新或卸载。
+
+#### Windows
+
+- **在哪打开**：右键「开始」菜单 → **终端 / PowerShell**（或按 `Win + X` 选择终端），在任意目录粘贴回车：
 
 ```powershell
 irm https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-windows.ps1 | iex
 ```
 
-自动检测并补装缺失的 Node.js / Git / `agy` CLI，支持独立新装酒馆（推荐）、接入现有酒馆、桌面端部署、一键更新及卸载。
+自动检测并补装缺失的 Node.js / Git / `agy` CLI，弹出 `1~5` 菜单：独立新装酒馆（推荐）、接入现有酒馆、桌面端部署、一键更新及卸载。
 
 <details>
-<summary>Windows 本地脚本参数与常见说明</summary>
+<summary>Windows 菜单项、默认路径与 CLI 参数说明</summary>
 
 - **交互菜单 5 项**：
-  1. `Antigravity CLI + SillyTavern 独立安装`（推荐）：免桌面端，自动新装独立隔离酒馆并生成桌面快捷方式，不碰原有酒馆；
+  1. `Antigravity CLI + SillyTavern 独立安装`（推荐）：免桌面端，自动新装独立隔离酒馆并生成桌面快捷方式 `启动酒馆.bat`，不碰原有酒馆；
   2. `接入现有 SillyTavern`：自动探测已有酒馆并仅注入插件；
-  3. `Antigravity 桌面端部署`：额外支持桌面端 Aux Pane 内嵌面板；
+  3. `Antigravity 桌面端部署`：额外支持桌面端 Aux Pane 内嵌面板，并生成 `启动酒馆-浏览器模式.bat`；
   4. `更新本插件`：自动拉取最新代码、重新构建并按原有部署形态原地同步，不改动端口、配置、存档与登录态；
   5. `卸载本插件`：仅卸载插件，不删 Node.js / Git / `agy` CLI 或任何酒馆存档与角色卡。
-- **已克隆仓库本地运行**（PowerShell 5.1 默认 `Restricted` 策略需显式绕过）：
+- **默认安装目录**：`%USERPROFILE%\antigravity-tavern-plugin`（即 `$HOME\antigravity-tavern-plugin`）。本地直接调用脚本（PowerShell 5.1 默认 `Restricted` 策略需显式绕过）：
   ```powershell
-  powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1
+  powershell -ExecutionPolicy Bypass -File "$HOME\antigravity-tavern-plugin\scripts\setup-windows.ps1"
   ```
 - **CLI 参数**：`-Mode desktop|cli|external|update|uninstall`、`-StRoot <现有酒馆目录>`、`-Port`、`-Proxy`、`-Update`、`-Uninstall`、`-NonInteractive`。
 - **注意**：Antigravity 桌面端安装包**不包含**独立的 `agy` CLI；脚本会自动补装，如需手动安装可执行 `irm https://antigravity.google/cli/install.ps1 | iex`。
@@ -61,16 +65,23 @@ irm https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/
 
 #### Linux / WSL2 / 服务器
 
+- **在哪打开**：打开系统终端 / WSL2 终端，或用 SSH 连上你的 Linux 服务器，在**任意目录**粘贴回车：
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh -o /tmp/setup-linux.sh && bash /tmp/setup-linux.sh
 ```
 
-自动检测并补装依赖，支持 `systemd` 后台常驻（推荐）、接入现有酒馆、一键启停、一键更新与卸载。
+自动检测并补装依赖，弹出 `1~5` 菜单：`systemd` 后台常驻安装（推荐）、接入现有酒馆、一键启停服务、一键更新与卸载。
 
 <details>
-<summary>Linux 参数与 PATH 说明</summary>
+<summary>Linux 菜单项、默认路径与 CLI 参数说明</summary>
 
 - **交互菜单 5 项**：`1` 独立安装并注册 systemd 后台服务（无 systemd 自动降级）、`2` 接入现有酒馆、`3` 关闭/打开服务、`4` 更新本插件（保留原端口与存档，运行中服务自动重启）、`5` 仅卸载本插件。
+- **默认安装目录**：`~/antigravity-tavern-plugin`。装完后也可以随时直接运行本机脚本打开菜单：
+  ```bash
+  bash ~/antigravity-tavern-plugin/scripts/setup-linux.sh
+  ```
+- **为什么不推荐直接 `curl ... | bash`**：管道输入是非交互模式，脚本会跳过数字菜单直接走默认 `headless` 安装；如需无交互直接传参，可使用 `curl ... | bash -s -- --mode systemd --non-interactive`。
 - **CLI 参数**：`--mode systemd|headless|external|toggle|update|uninstall`、`--st-root`、`--toggle`、`--update`、`--uninstall`、`--host`、`--port`、`--proxy`、`--non-interactive`。
 - **补 PATH**：装完 `agy` 后若提示找不到命令，在当前 shell 执行：
   ```bash
@@ -79,36 +90,31 @@ curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugi
 
 </details>
 
-#### Docker / NAS
+#### Docker / NAS（飞牛 / 群晖 / 威联通 / Unraid / 通用 Linux）
+
+- **在哪打开**：用 SSH 连上你的 NAS / 服务器终端（或打开 NAS 网页端自带的终端），在**任意目录**粘贴回车：
 
 ```bash
-git clone https://github.com/Stalker457/antigravity-tavern-plugin.git
-cd antigravity-tavern-plugin
-bash scripts/docker-setup.sh
+curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o /tmp/docker-setup.sh && bash /tmp/docker-setup.sh
 ```
 
-支持以只读方式零污染叠加到**已有酒馆容器**（绝不修改既有 `docker-compose.yml` 与 `config/config.yaml`），也支持全新裸机一键拉起官方 SillyTavern（宿主机无需安装 Node.js）。
+自动探测正在运行的 SillyTavern 容器并弹出 `1~5` 运维菜单（安装/开启、暂停、更新、卸载、查看状态）。支持以只读方式零污染叠加到**已有酒馆容器**（绝不修改既有 `docker-compose.yml` 与 `config/config.yaml`）；若宿主机还没有官方酒馆，交互时会询问是否一键拉起全新官方 SillyTavern（宿主机无需安装 Node.js 或提前 `git clone`）。
 
 <details>
-<summary>Docker 常用参数与裸机初始化</summary>
+<summary>Docker 常用直达参数与目录说明</summary>
+
+先按上方命令将脚本下载到 `/tmp/docker-setup.sh` 后，也可直接带参数执行：
 
 ```bash
-bash scripts/docker-setup.sh enable --init-st                  # 全新机器从零拉起官方酒馆
-bash scripts/docker-setup.sh enable --init-st --st-port 8000   # 指定酒馆端口
-bash scripts/docker-setup.sh enable --proxy http://<host>:<port> # 配置代理
+bash /tmp/docker-setup.sh enable --init-st                    # 全新机器从零拉起官方酒馆并叠加插件
+bash /tmp/docker-setup.sh enable --init-st --st-port 8000     # 指定酒馆端口
+bash /tmp/docker-setup.sh enable --proxy http://<host>:<port> # 配置访问代理
+bash /tmp/docker-setup.sh status                              # 查看运行状态与访问地址
 ```
 
-- 已有酒馆容器的所有新增文件统一收口在 `<ST目录>/agy-bridge/`。
+- 已有酒馆容器的所有新增文件统一收口在 `<酒馆目录>/agy-bridge/`。
 
 </details>
-
-### 如何更新已部署版本
-
-无需卸载重装，不会影响角色卡、聊天记录、端口设置或 Google 登录态：
-
-- **Windows**：重新运行一键安装脚本，选择 **`4) 更新本插件`**（或在已克隆目录执行 `powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1 -Update`）。
-- **Linux / WSL2**：重新运行一键安装脚本，选择 **`4) 更新本插件`**（或直接执行 `bash scripts/setup-linux.sh --update`）。
-- **Docker / NAS**：在插件源码目录执行 `bash scripts/docker-setup.sh update`（或在交互菜单选择 `3) 同步更新插件 / 重建底座（update）`），自动拉取最新代码、重新编译并重启容器。
 
 ### 首次使用只需 1 步
 
@@ -120,6 +126,44 @@ bash scripts/docker-setup.sh enable --proxy http://<host>:<port> # 配置代理
 > [!TIP]
 > - `agy` CLI 的登录态与 Antigravity 桌面端相互独立，即使在桌面端侧边栏内首次使用，也需点一次「网页登录」，授权后会持久保存。
 > - 若新账号提示**资格核验**，按浏览器页面指引完成验证或更换可用个人账号即可。
+
+### 日常如何运行、启停与查看地址
+
+- **Windows**：
+  - 独立安装（菜单选 `1`）：直接双击桌面的 **`启动酒馆.bat`**，保持命令行窗口开启，浏览器打开窗口打印的地址即可；关闭窗口即停止服务。
+  - 接入现有酒馆（菜单选 `2`）：按你原来的方式启动现有 SillyTavern（如双击原酒馆的 `Start.bat`）。
+  - Antigravity 桌面端（菜单选 `3`）：打开 Antigravity 桌面端在侧边栏（Aux Pane）使用，或双击桌面 **`启动酒馆-浏览器模式.bat`** 在独立浏览器打开。
+- **Linux / WSL2 / 服务器**：
+  - 菜单选 `1` 安装后已自动注册 `systemd` 后台常驻服务（开机自启）。想开关服务或忘记访问地址时，打开终端/SSH 在**任意目录**重新粘贴上方 Linux 一键命令选 **`3) 关闭服务 / 打开服务`**，或直接执行：
+    ```bash
+    bash ~/antigravity-tavern-plugin/scripts/setup-linux.sh --toggle
+    ```
+  - 无 `systemd` 环境（如部分 WSL2 / 容器）也可用上面的 `--toggle` 在后台启停，或前台运行 `~/antigravity-tavern-plugin/start-tavern.sh`（`Ctrl+C` 停止）；接入现有酒馆则按原方式启动。
+- **Docker / NAS**：
+  - 安装完成后容器已在后台常驻运行，浏览器直接访问 `http://<NAS或服务器IP>:<端口>/`（忘记地址、暂停切回官方镜像或重新开启时，SSH 进终端在**任意目录**重新粘贴上方 Docker 一键命令弹出菜单，选 **`5` 查看状态与访问地址**、**`2` 暂停**、**`1` 开启**）。
+
+### 如何更新已部署版本
+
+无需卸载重装，不会影响角色卡、聊天记录、端口设置或 Google 登录态。**不用找安装目录，打开对应终端在任意目录直接复制执行即可**：
+
+- **Windows（PowerShell）**：粘贴执行一键命令，弹出菜单后输入 **`4`** 回车：
+  ```powershell
+  irm https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-windows.ps1 | iex
+  ```
+  免选菜单直达更新：
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File "$HOME\antigravity-tavern-plugin\scripts\setup-windows.ps1" -Update
+  ```
+- **Linux / WSL2（终端 / SSH）**：一条命令直达更新（自动拉取最新代码、重新编译并重启运行中的服务）：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh | bash -s -- --update
+  ```
+  （如果想先看版本对比并交互确认，执行 `curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh -o /tmp/setup-linux.sh && bash /tmp/setup-linux.sh` 后输入 **`4`** 回车）
+- **Docker / NAS（SSH 终端）**：一条命令直达更新（自动拉取最新代码、用临时容器重新编译并重启酒馆容器）：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o /tmp/docker-setup.sh && bash /tmp/docker-setup.sh update
+  ```
+  （如需顺便拉取最新官方 SillyTavern 基础镜像，在末尾追加 `--pull`；或执行 `bash /tmp/docker-setup.sh` 进菜单后输入 **`3`** 回车）
 
 ---
 

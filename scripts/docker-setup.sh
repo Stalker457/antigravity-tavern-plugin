@@ -828,6 +828,11 @@ prompt_proxy_if_needed() {
   if [ -n "$PROXY_URL" ] || [ "$NON_INTERACTIVE" -eq 1 ]; then
     return 0
   fi
+  # update 场景或已完成过首次安装（已有 meta.env / docker-compose.agy.yml）时，
+  # 直接沿用原有代理设置（含未设置代理），不再重复询问；如需调整请显式传 --proxy <url>。
+  if [ "$ACTION" = "update" ] || [ -f "$META_FILE" ] || [ -f "${AGY_DIR}/docker-compose.agy.yml" ]; then
+    return 0
+  fi
   if [ -t 0 ] || [ "$FORCE_MENU" -eq 1 ]; then
     printf '[agy-docker] 是否需要配置 HTTP/HTTPS 代理访问 Google？（已有透明代理直接回车跳过，例如 http://192.168.1.2:7890）: '
     local input=""
@@ -970,6 +975,31 @@ fetch_bundle_from_url() {
   log "已从远程预构建包解出插件产物：${url}"
 }
 
+# 将源码仓库浅克隆到目标目录（宿主机无 git 时自动退回一次性构建容器执行克隆）
+clone_repo_shallow() {
+  local url="$1"
+  local repo_dir="$2"
+  if command -v git >/dev/null 2>&1; then
+    log "正在克隆源码仓库：${url}"
+    git clone --depth 1 "$url" "$repo_dir" || die "克隆源码仓库失败：${url}"
+  elif command -v docker >/dev/null 2>&1; then
+    log "宿主机无 git，正在用一次性容器克隆源码仓库：${url}"
+    mkdir -p "$repo_dir"
+    local clone_args=()
+    clone_args+=(--user "$(id -u):$(id -g)")
+    clone_args+=(-v "${repo_dir}:/repo" -w /repo)
+    if [ -n "$PROXY_URL" ]; then
+      clone_args+=(-e "HTTP_PROXY=${PROXY_URL}" -e "HTTPS_PROXY=${PROXY_URL}" -e "NO_PROXY=localhost,127.0.0.1,::1")
+    fi
+    docker run --rm "${clone_args[@]}" --entrypoint git "$BUILD_IMAGE" clone --depth 1 "$url" /repo \
+      || die "容器内克隆源码仓库失败：${url}"
+  else
+    die "宿主机既无 git 也无 docker，无法克隆源码仓库：${url}"
+  fi
+
+  [ -f "${repo_dir}/package.json" ] || die "克隆到的源码仓缺少 package.json：${url}"
+}
+
 # 既无本地 dist 又不在源码仓：按 --repo 克隆源码到临时目录后自动编译
 clone_and_build_repo() {
   local url="$1"
@@ -980,19 +1010,7 @@ clone_and_build_repo() {
   register_tmp_dir "$tmp_dir"
 
   local repo_dir="${tmp_dir}/repo"
-  if command -v git >/dev/null 2>&1; then
-    log "正在克隆源码仓库：${url}"
-    git clone --depth 1 "$url" "$repo_dir" || die "克隆源码仓库失败：${url}"
-  elif command -v docker >/dev/null 2>&1; then
-    log "宿主机无 git，正在用一次性容器克隆源码仓库：${url}"
-    mkdir -p "$repo_dir"
-    docker run --rm --user "$(id -u):$(id -g)" -v "${repo_dir}:/repo" -w /repo --entrypoint git "$BUILD_IMAGE" clone --depth 1 "$url" /repo \
-      || die "容器内克隆源码仓库失败：${url}"
-  else
-    die "宿主机既无 git 也无 docker，无法克隆源码仓库：${url}"
-  fi
-
-  [ -f "${repo_dir}/package.json" ] || die "克隆到的源码仓缺少 package.json：${url}"
+  clone_repo_shallow "$url" "$repo_dir"
   if has_host_node_build_toolchain; then
     build_bundle_locally "$repo_dir" "$out_dir"
   else
@@ -1070,7 +1088,11 @@ sync_bundle_files() {
 
   # 零 Node 裸机自动补齐：确实没有任何现成产物时，
   # 按 --bundle-url -> 源码仓编译（宿主机 Node >= 20 则本地编译，否则一次性容器编译）自动获取。
+  # 单文件运行（如 /tmp/docker-setup.sh）且未显式指定来源时，默认使用官方仓库临时克隆并编译。
   if [ -z "$resolved_bundle" ] && [ "$reuse_existing" -eq 0 ]; then
+    if [ -z "$BUNDLE_URL" ] && [ -z "$repo_root" ] && [ -z "$REPO_URL" ]; then
+      REPO_URL="$DEFAULT_REPO_URL"
+    fi
     resolve_bundle_dir "$repo_root"
     resolved_bundle="$BUILD_OUT_DIR"
   fi
@@ -1318,8 +1340,72 @@ refresh_repo_for_update() {
   local script_dir=""
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   local repo_root=""
-  repo_root="$(cd "${script_dir}/.." && pwd)"
-  if [ ! -f "${repo_root}/package.json" ] || [ ! -d "${repo_root}/src" ]; then
+  local candidate=""
+  candidate="$(cd "${script_dir}/.." && pwd)"
+  if [ -f "${candidate}/package.json" ] && [ -d "${candidate}/src" ]; then
+    repo_root="$candidate"
+  else
+    for candidate in "$PWD" "${HOME}/antigravity-tavern-plugin"; do
+      if [ -n "$candidate" ] && [ -f "${candidate}/package.json" ] && [ -f "${candidate}/plugin.json" ] && [ -d "${candidate}/src" ]; then
+        repo_root="$candidate"
+        break
+      fi
+    done
+  fi
+
+  if [ -z "$repo_root" ]; then
+    # 单文件运行（如 /tmp/docker-setup.sh 或 agy-bridge/docker-setup.sh）且本机未定位到源码仓：
+    # 自动从远程仓库临时克隆最新源码、对比版本后重新编译并覆盖更新，无需用户记忆源码目录。
+    local effective_repo="${REPO_URL:-$DEFAULT_REPO_URL}"
+    local deployed_ver=""
+    if [ -f "${AGY_DIR}/ui-extension/manifest.json" ]; then
+      deployed_ver="$(read_json_version_from_file "${AGY_DIR}/ui-extension/manifest.json")"
+    fi
+    if [ -n "$deployed_ver" ]; then
+      UPDATE_BEFORE_LABEL="v${deployed_ver}"
+    fi
+
+    log "update 场景：未检测到本地源码仓，正在从远程仓库拉取最新源码..."
+    local tmp_dir=""
+    tmp_dir="$(mktemp -d 2>/dev/null || true)"
+    [ -n "$tmp_dir" ] || die "无法创建临时目录，请检查宿主机 /tmp 可写性。"
+    register_tmp_dir "$tmp_dir"
+
+    local tmp_repo="${tmp_dir}/repo"
+    clone_repo_shallow "$effective_repo" "$tmp_repo"
+    UPDATE_REPO_ROOT="$tmp_repo"
+
+    local remote_ver="" remote_sha="" remote_label=""
+    remote_ver="$(read_json_version_from_file "${tmp_repo}/package.json")"
+    if [ -z "$remote_ver" ]; then
+      remote_ver="$(read_json_version_from_file "${tmp_repo}/plugin.json")"
+    fi
+    if [ -d "${tmp_repo}/.git" ] && command -v git >/dev/null 2>&1; then
+      remote_sha="$(git_short_commit "$tmp_repo" "HEAD")"
+    fi
+    remote_label="$(format_version_label "$remote_ver" "$remote_sha")"
+
+    if [ -n "$deployed_ver" ]; then
+      log "  当前已部署版本：v${deployed_ver}"
+    fi
+    log "  仓库最新版本：${remote_label}"
+
+    if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; then
+      local confirm_ans=""
+      printf '[agy-docker] 是否立即基于最新代码重新编译并更新插件？[Y/n]: '
+      read -r confirm_ans || confirm_ans=""
+      case "$confirm_ans" in
+        n|N|no|NO)
+          log "已取消更新，未做任何改动。"
+          UPDATE_CANCELLED=1
+          return 0
+          ;;
+      esac
+    fi
+
+    log "update 场景：正在基于最新源码重新编译插件产物..."
+    resolve_bundle_dir "$tmp_repo"
+    BUNDLE_DIR="$BUILD_OUT_DIR"
     return 0
   fi
 
