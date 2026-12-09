@@ -235,6 +235,12 @@ const LAUNCHER_RELOAD_TIMEOUT_MS = 5_000;
 /** 本机 Launcher 的重启路径。 */
 const LAUNCHER_RELOAD_PATH = '/_launcher/reload-st';
 
+/** 本机 Launcher 的局域网访问开关路径。 */
+const LAUNCHER_LAN_ACCESS_PATH = '/_launcher/lan-access';
+
+/** Launcher 局域网配置读写超时（毫秒）。 */
+const LAUNCHER_LAN_ACCESS_TIMEOUT_MS = 5_000;
+
 /** `POST /ui/acp/auth/submit` 请求体中的授权码字段名。 */
 const ACP_AUTH_CODE_KEY = 'code';
 
@@ -4971,6 +4977,183 @@ export async function init(router: RouterLike): Promise<void> {
         );
       } else {
         // 测试桩没有 .once：退化为下一轮事件循环异步触发。
+        setImmediate(fire);
+      }
+    }),
+  );
+
+  /**
+   * GET /ui/lan-access：查询本机托管 SillyTavern 的局域网访问状态与访问地址。
+   *
+   * 只读、零凭据：绝不返回密码原文，仅返回 `hasPassword` 布尔值与本机局域网 IP 列表。
+   */
+  router.get(
+    '/ui/lan-access',
+    guard(async (req, res) => {
+      setNoStore(res);
+      const loopbackClient = isStrictLoopbackRemoteAddress(req);
+      if (!canRestartLocalService(pluginDataDir)) {
+        sendJson(res, 200, {
+          ok: true,
+          supported: false,
+          enabled: false,
+          hasPassword: false,
+          username: 'user',
+          host: '127.0.0.1',
+          port: 0,
+          lanUrls: [],
+          loopbackClient,
+        });
+        return;
+      }
+      const port =
+        launcherPortOverride !== null
+          ? launcherPortOverride
+          : resolveLauncherPort(pluginDataDir);
+      const result = await requestLauncherJson(
+        port,
+        'GET',
+        {},
+        null,
+        LAUNCHER_LAN_ACCESS_PATH,
+        LAUNCHER_LAN_ACCESS_TIMEOUT_MS,
+      );
+      const body = result.body ?? {};
+      if (!result.ok || body.ok !== true) {
+        sendJson(res, 200, {
+          ok: true,
+          supported: false,
+          enabled: false,
+          hasPassword: false,
+          username: 'user',
+          host: '127.0.0.1',
+          port: 0,
+          lanUrls: [],
+          loopbackClient,
+        });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        supported: body.supported === true,
+        enabled: body.enabled === true,
+        hasPassword: body.hasPassword === true,
+        username: typeof body.username === 'string' && body.username.trim() ? body.username.trim() : 'user',
+        host: typeof body.host === 'string' ? body.host : '127.0.0.1',
+        port: Number.isFinite(Number(body.port)) ? Number(body.port) : 0,
+        lanUrls: Array.isArray(body.lanUrls)
+          ? body.lanUrls.filter((item): item is string => typeof item === 'string')
+          : [],
+        loopbackClient,
+      });
+    }),
+  );
+
+  /**
+   * POST /ui/lan-access：一键切换局域网访问并自动热重启本机托管 SillyTavern。
+   *
+   * 安全门禁：
+   * 1. 严格本机回环（禁止局域网设备修改宿主机监听/密码配置）；
+   * 2. 同源 CSRF 校验；
+   * 3. 密码只在内存中经本机回环透传给 Launcher 写入 0o600 `config.yaml`，绝不写日志、绝不回显。
+   */
+  router.post(
+    '/ui/lan-access',
+    guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
+      setNoStore(res);
+      if (!isStrictLoopbackRemoteAddress(req)) {
+        sendJson(res, 403, {
+          ok: false,
+          error: 'loopback_only',
+          message: '为保护本机安全，请在本机浏览器中修改局域网访问设置。',
+        });
+        return;
+      }
+      if (!canRestartLocalService(pluginDataDir)) {
+        sendJson(res, 409, {
+          ok: false,
+          error: 'launcher_unavailable',
+          message: '当前由外部酒馆或 Docker 托管，请在其配置文件中调整监听地址。',
+        });
+        return;
+      }
+      const reqBody = bodyOf(req as BridgeRequestLike);
+      if (typeof reqBody.enabled !== 'boolean') {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_body',
+          message: '请求参数非法。',
+        });
+        return;
+      }
+      const forwardPayload: Record<string, unknown> = {
+        enabled: reqBody.enabled,
+      };
+      if (reqBody.enabled) {
+        if (typeof reqBody.authMode === 'string') forwardPayload.authMode = reqBody.authMode;
+        if (typeof reqBody.username === 'string') forwardPayload.username = reqBody.username;
+        if (typeof reqBody.password === 'string') forwardPayload.password = reqBody.password;
+        if (reqBody.confirmNoPassword === true) forwardPayload.confirmNoPassword = true;
+      }
+
+      const port =
+        launcherPortOverride !== null
+          ? launcherPortOverride
+          : resolveLauncherPort(pluginDataDir);
+      const applied = await requestLauncherJson(
+        port,
+        'POST',
+        {},
+        forwardPayload,
+        LAUNCHER_LAN_ACCESS_PATH,
+        LAUNCHER_LAN_ACCESS_TIMEOUT_MS,
+      );
+      const body = applied.body ?? {};
+      if (!applied.ok || body.ok !== true) {
+        const statusCode = applied.status >= 400 && applied.status < 600 ? applied.status : 502;
+        sendJson(res, statusCode, {
+          ok: false,
+          error: typeof body.error === 'string' ? body.error : 'lan_access_failed',
+          message:
+            typeof body.message === 'string' && body.message.trim()
+              ? body.message.trim()
+              : '更新局域网配置失败，请稍后重试。',
+        });
+        return;
+      }
+
+      const extra: Record<string, unknown> = {};
+      const localPort = Number((req as BridgeRequestLike)?.socket?.localPort);
+      if (Number.isFinite(localPort) && localPort > 0) extra.port = localPort;
+      lastRestartTriggeredAt = Date.now();
+      try {
+        sendJson(res, 200, {
+          ok: true,
+          supported: true,
+          enabled: body.enabled === true,
+          hasPassword: body.hasPassword === true,
+          username: typeof body.username === 'string' && body.username.trim() ? body.username.trim() : 'user',
+          host: typeof body.host === 'string' ? body.host : '127.0.0.1',
+          port: Number.isFinite(Number(body.port)) ? Number(body.port) : 0,
+          lanUrls: Array.isArray(body.lanUrls)
+            ? body.lanUrls.filter((item): item is string => typeof item === 'string')
+            : [],
+          restarting: true,
+        });
+      } catch {
+        return;
+      }
+      const fire = (): void => {
+        void triggerLauncherReload(port, extra).catch(() => undefined);
+      };
+      const once = (res as { once?: unknown }).once;
+      if (typeof once === 'function') {
+        (res as { once(event: string, listener: () => void): unknown }).once(
+          'finish',
+          fire,
+        );
+      } else {
         setImmediate(fire);
       }
     }),

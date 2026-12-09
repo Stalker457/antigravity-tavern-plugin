@@ -175,7 +175,13 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 
 1. **长对话切勿中途切换思考强度（Effort）**：切换思考强度会破坏服务端隐式前缀缓存，导致整段历史全量重算、显著增加配额消耗与延迟。建议在开新档或对话初期固定配置。
 2. **长对话适时切换新会话**：由于 Antigravity 属于有状态会话，当感到模型注意力下降或上下文过长时，建议手动切换一次新会话（推荐每 **20～30 轮**，或上下文在 **300K～400K** 左右切换）。切换后的首轮会重新导入预设与必要信息，前序缓存会自然失效一次，随后即可在更清爽的上下文中重新建立增量缓存。
-3. **放开局域网 / 远程访问务必保留访问控制**：使用 `--host 0.0.0.0` 或部署全新 SillyTavern 1.19+（默认 `whitelistMode: true`，浏览器遇 403 时请把来源加入 `whitelist`）时，请务必开启 `basicAuthMode` 密码或配合反向代理 / 防火墙控制访问，**不要为了省事关闭安全开关**。
+3. **如何开启局域网访问（以及公共网络安全提醒）**：
+   - 默认情况下，无论是无头独立启动还是桌面端托管模式，本插件均将 SillyTavern 严格锁定在本机回环 `127.0.0.1`，且保留 SillyTavern 原生的 `whitelistMode` 与 CSRF 保护，**不会在局域网或公共 Wi-Fi 下默认裸奔**。
+   - 如需让手机、平板或同局域网设备访问，可按需选择以下任一方式显式放开：
+     - **控制台一键开关（最省事，适用于桌面托管与独立安装）**：在本机浏览器打开酒馆 →「用量与控制台 → 控制中心 → 服务管理 → 局域网访问」，按引导选择**设置访问密码（推荐）**或**确认不设密码（关闭白名单）**，确认后自动保存并重启生效，同时展示本机局域网访问地址供一键复制；
+     - **无头模式命令行**：启动时传入 `--host 0.0.0.0`（或设置环境变量 `AGY_TAVERN_ST_HOST=0.0.0.0`）；
+     - **手动改配置文件**：直接修改托管目录下的 `config.yaml`（设置 `listen: true`、`listenAddress.ipv4: 0.0.0.0`，插件后续启动不会覆盖你的修改），或在 `<PLUGIN_DATA>/bridge-config.json` 中显式配置 `"stHost": "0.0.0.0"` 后重启服务。
+   - **安全提醒**：放开局域网监听后（SillyTavern 1.19+ 默认 `whitelistMode: true`，浏览器遇 403 时请把信任设备 IP 加入 `whitelist`），请务必开启 `basicAuthMode` 密码或配合反向代理 / 防火墙控制访问，**不要为了省事在不可信网络中关闭安全开关**。
 4. **预设与提示词需自行准备**：本插件仅负责协议桥接，不内置任何破限提示词或酒馆预设；不同预设的实际表现与适配度存在差异，请自行寻找合适的酒馆预设按需测试使用。
 
 ---
@@ -206,23 +212,23 @@ agy plugin validate .   # 官方插件清单与 hooks 校验
 > 条款原文以官方最新版本为准：[antigravity.google/terms/](https://antigravity.google/terms/)（2026-12-01 更新）。
 > 本项目合规性由 Gemini 4 Neon 依照最新条款审核。
 
-- **合规定位**：Google Antigravity Additional Terms of Service 第 6 条明确允许「通过标准 **ACP** 通道，用第三方 UI 包装**未修改**的 Antigravity harness」。本插件仅作为官方 `agy acp --stdio` 的标准客户端，**不抽取 OAuth 凭据、不调用内部 RPC、不修改二进制、不做账号池化**。
+- **合规定位（默认 ACP 模式）**：Google Antigravity Additional Terms of Service 第 6 条明确允许「通过标准 **ACP** 通道，用第三方 UI 包装**未修改**的 Antigravity harness」。在默认 **ACP 模式**下，本插件仅作为官方 `agy acp --stdio` 的标准客户端，**不读取或落盘长期 OAuth 令牌文件、不调用未公开内部 RPC、不修改二进制、不做账号池化**。
 - **核心安全边界**：
   - `/v1/*` 严格锁定本机回环（`127.0.0.1` / `::1`）且强制校验非空 `bridgeSecret`（fail-closed），即便酒馆监听 `0.0.0.0`，外部设备也**永远无法将其当作 OpenAI 兼容模型代理调用**；
   - 双层禁止工具调用（ACP 工作区 `.agents/hooks.json` 物理拦截 + 客户端侧权限请求一律拒签）；
-  - 严格拦截后台静默扩展（`HumanIntentGate` 仅放行人类真实交互触发），1:1 有状态会话增量 Diff，独立 `--app-data-dir antigravity-tavern-acp` 目录隔离；
-  - 仅限**单账号个人私有使用**，不提供托管服务，不落盘任何本地凭据文件。
+  - 严格拦截后台静默扩展（`HumanIntentGate` 仅放行人类真实交互触发），1:1 有状态会话增量 Diff，默认使用独立 `--app-data-dir antigravity-tavern-acp` 目录隔离；
+  - 仅限**单账号个人私有使用**，不提供托管服务，不落盘任何长期 OAuth 凭据文件；对凭据边界有更高顾虑的用户，可不走酒馆内「网页登录」，直接在终端手动执行官方 `agy acp --login`。
 
 <details>
 <summary>展开查看完整条款对照、诚实残余提示与处罚范围说明</summary>
 
-### 条款要点对照（Additional Terms · 第 6 条）
+### 条款要点对照（Additional Terms · 第 6 条 · 默认 ACP 模式）
 
-| 官方条款要点 | 本插件的实际行为 | 结论 |
+| 官方条款要点 | 本插件的实际行为（默认 ACP 模式） | 结论 |
 | :--- | :--- | :--- |
 | **允许**用标准 ACP + 第三方 UI 包装**未修改**的 Antigravity harness | 只启动官方 `agy acp --stdio`；`clientInfo` 透明声明为 `antigravity-tavern-acp`；零魔改二进制；子进程 `cwd` 指向中性叙事工作区 | ✅ **明确允许** |
-| **禁止**抽取 / 转发 OAuth 凭据 | 不读取、不落盘、不转发任何 OAuth / CSRF 凭据，绝不下发至浏览器 DOM 或写入日志 | ✅ 未触碰 |
-| **禁止**调用未公开内部 RPC | 仅使用标准 ACP 方法（`initialize` / `session/new` / `session/prompt` / `session/cancel` 等） | ✅ 未触碰 |
+| **禁止**抽取 / 转发 OAuth 凭据 | 不读取、不解析、不落盘长期 OAuth 令牌文件，绝不下发至浏览器 DOM 或写入日志；内置「网页登录」仅在内存中将用户主动粘贴的一次性授权码透传给官方 `agy acp --login` 子进程 `stdin`（有顾虑的用户也可直接在终端手动执行 `agy acp --login`） | ✅ 未抽取长期令牌 |
+| **禁止**调用未公开内部 RPC | 默认 ACP 模式仅使用标准 ACP 方法（`initialize` / `session/new` / `session/prompt` / `session/cancel` 等），**零调用内部 RPC**（注：仓库内仍保留已搁置的桌面端 Safe Mode WIP 遗留代码，仅在手动切回 Safe Mode 且桌面宿主注入环境变量时才会对本机回环调用会话标题/列表接口） | ✅ ACP 路径未触碰 |
 | **禁止**修改官方二进制 | 全程仅 spawn 官方可执行文件，绝不 patch / 注入 / 替换 | ✅ 未触碰 |
 | **禁止**账号池化 / 多账号轮换提额 | 无任何多账号管理或轮换能力，仅使用本机已登录的单一账号 | ✅ 未触碰 |
 | **禁止**改造成对外原始模型代理 | `/v1/*` 严格回环 + fail-closed 密钥，非回环请求一律 `403 access_denied`；`/_sidecar/*` 严格校验宿主 `x-sidecar-token` | ✅ 未触碰 |
@@ -236,7 +242,7 @@ agy plugin validate .   # 官方插件清单与 hooks 校验
 ### 处罚范围与进程隔离说明
 
 - **处罚隔离（官方口径）**：按 2026-12-01 更新条款，违规处置限定于 Antigravity 产品访问权限本身并提供官方申诉渠道，而非直接波及整个 Google 账号（Google 账号自身风控规则独立适用）。
-- **目录与进程隔离**：ACP 使用独立目录 `--app-data-dir antigravity-tavern-acp` 与桌面端物理隔离，删除即清场；子进程内注入 `AGY_TAVERN_ACP_CHILD=1`，宿主 Hooks 自动静默旁路，绝不双引擎抢话。
+- **目录与进程隔离**：默认使用独立目录 `--app-data-dir antigravity-tavern-acp` 与桌面端物理隔离，删除即清场（注：在无头 Linux 环境下，若仅探测到官方 `~/.gemini/antigravity-cli/antigravity-oauth-token` 存在且隔离目录尚无登录态，会自动沿用 `antigravity-cli` 以免重复登录——本插件绝不读取该文件内容，也可通过 `acpAppDataDir` 显式强制隔离）；子进程内注入 `AGY_TAVERN_ACP_CHILD=1`，宿主 Hooks 自动静默旁路，绝不双引擎抢话。
 
 </details>
 

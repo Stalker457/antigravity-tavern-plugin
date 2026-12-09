@@ -10,6 +10,7 @@
  * 绝不进入任何返回值。
  */
 import http from 'node:http';
+import https from 'node:https';
 
 /** 官方 ConversationService 的调用环境（缺失任一项即视为不可用）。 */
 export interface ConversationServiceEnv {
@@ -37,15 +38,30 @@ const MAX_RESPONSE_BYTES = 1024 * 1024;
 
 /** 已解析的 TCP 目标。 */
 interface ResolvedAddress {
+  protocol: 'http:' | 'https:';
   host: string;
   port: number;
 }
 
+/** 严格回环主机白名单：绝不允许将 `ANTIGRAVITY_CSRF_TOKEN` 发往任何非本机回环地址。 */
+function isLoopbackHost(rawHost: string): boolean {
+  const host = String(rawHost ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  if (host === 'localhost' || host === '::1') return true;
+  const ipv4 = host.startsWith('::ffff:') ? host.slice(7) : host;
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ipv4)) return false;
+  const parts = ipv4.split('.').map(Number);
+  return parts[0] === 127 && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255);
+}
+
 /**
- * 解析官方 `ANTIGRAVITY_LS_ADDRESS`。
+ * 解析官方 `ANTIGRAVITY_LS_ADDRESS`（严格限制仅允许本机回环地址）。
  *
  * 支持三种写法：`host:port`、`[::1]:port`、`http(s)://host:port`；
- * 多个地址以逗号 / 分号分隔时只取第一个。任何无法识别的内容一律返回 `null`。
+ * 多个地址以逗号 / 分号分隔时只取第一个。任何非回环主机或无法识别的内容一律返回 `null`。
  */
 function resolveAddress(raw: string): ResolvedAddress | null {
   const value = String(raw ?? '').trim();
@@ -56,13 +72,20 @@ function resolveAddress(raw: string): ResolvedAddress | null {
   if (/^https?:\/\//i.test(first)) {
     try {
       const url = new URL(first);
+      const protocol = url.protocol === 'https:' ? 'https:' : 'http:';
       const host = url.hostname.replace(/^\[|\]$/g, '');
-      const fallbackPort = url.protocol === 'https:' ? 443 : 80;
+      const fallbackPort = protocol === 'https:' ? 443 : 80;
       const port = url.port ? Number(url.port) : fallbackPort;
-      if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
+      if (
+        !host ||
+        !isLoopbackHost(host) ||
+        !Number.isInteger(port) ||
+        port <= 0 ||
+        port > 65535
+      ) {
         return null;
       }
-      return { host, port };
+      return { protocol, host, port };
     } catch {
       return null;
     }
@@ -72,20 +95,32 @@ function resolveAddress(raw: string): ResolvedAddress | null {
   if (bracketed) {
     const host = String(bracketed[1] ?? '').trim();
     const port = Number(bracketed[2]);
-    if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
+    if (
+      !host ||
+      !isLoopbackHost(host) ||
+      !Number.isInteger(port) ||
+      port <= 0 ||
+      port > 65535
+    ) {
       return null;
     }
-    return { host, port };
+    return { protocol: 'http:', host, port };
   }
 
   const plain = /^([^:]+):(\d+)$/.exec(first);
   if (!plain) return null;
   const host = String(plain[1] ?? '').trim();
   const port = Number(plain[2]);
-  if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
+  if (
+    !host ||
+    !isLoopbackHost(host) ||
+    !Number.isInteger(port) ||
+    port <= 0 ||
+    port > 65535
+  ) {
     return null;
   }
-  return { host, port };
+  return { protocol: 'http:', host, port };
 }
 
 /**
@@ -149,9 +184,10 @@ function postConversationServiceOnce(
     };
 
     const body = Buffer.from(JSON.stringify(payload ?? {}), 'utf8');
+    const transport = address.protocol === 'https:' ? https : http;
     let request: http.ClientRequest;
     try {
-      request = http.request(
+      request = transport.request(
         {
           host: address.host,
           port: address.port,
@@ -238,7 +274,7 @@ async function postConversationService(
     return postConversationServiceOnce(
       method,
       payload,
-      { host: '127.0.0.1', port: address.port },
+      { protocol: address.protocol, host: '127.0.0.1', port: address.port },
       csrfToken,
       timeoutMs,
     );

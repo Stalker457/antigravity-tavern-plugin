@@ -44,7 +44,13 @@ import {
   type ConversationTokenSummary,
   type LogTailResult,
 } from './debug-ui.js';
-import { patchStConfig } from './config-patcher.js';
+import {
+  applyLanAccessToStConfig,
+  patchStConfig,
+  readLanAccessStatusFromStConfig,
+  type LanAccessAuthMode,
+} from './config-patcher.js';
+import { writeJsonAtomicSync } from '../shared/atomic-fs.js';
 import {
   fetchConversationRunStatus,
   fetchConversationTitleInfo,
@@ -175,10 +181,12 @@ let hasObservedConversation = false;
 let headlessAcp = false;
 /** 无头模式显式指定的本机壳页端口（0 表示交由系统分配）。 */
 let headlessLauncherPort = 0;
-/** SillyTavern 监听地址（缺省严格回环；无头 NAS 场景可显式传 `0.0.0.0`）。 */
+/** SillyTavern 监听地址（缺省严格回环；无头 NAS 或桌面端显式配置可放开 `0.0.0.0`）。 */
 let stListenHost = DEFAULT_ST_LISTEN_HOST;
 /** 是否已显式放开局域网监听（仅用于打印安全提醒，绝不隐式生效）。 */
 let stListenLanExposed = false;
+/** 是否由 CLI `--host` / `AGY_TAVERN_ST_HOST` / `bridge-config.json.stHost` 显式指定监听地址。 */
+let stListenHostExplicit = false;
 /**
  * 首选 SillyTavern 起始端口（`main()` 解析后写入；0 表示尚未解析，按缺省 18765）。
  *
@@ -1959,6 +1967,8 @@ export interface LauncherCliFlags {
   stPort: number;
   /** 用户是否显式要求局域网监听（`0.0.0.0` / `::`）。 */
   lanExposed: boolean;
+  /** 是否由 CLI `--host` 或环境变量 `AGY_TAVERN_ST_HOST` 显式指定监听地址。 */
+  explicitHost?: boolean;
   /** Launcher 自身壳页监听端口（0 表示交由宿主注入 / 系统分配）。 */
   launcherPort: number;
   /** 无法识别或取值非法时的中性提示（空串表示无警告）。 */
@@ -2054,6 +2064,7 @@ export function parseLauncherCliFlags(
     stHost: host,
     stPort,
     lanExposed: host === '0.0.0.0' || host === '::',
+    explicitHost: Boolean(normalizedHost),
     launcherPort,
     warning: warnings.join(' '),
   };
@@ -2132,8 +2143,10 @@ export function buildStListenArgs(input: {
   headless: boolean;
   host: string;
   lanExposed: boolean;
+  /** 是否显式配置了监听地址（桌面端仅在显式指定 `stHost` 时追加覆盖参数，否则交由 `config.yaml` 决定）。 */
+  explicitHost?: boolean;
 }): string[] {
-  if (!input?.headless) return [];
+  if (!input?.headless && input?.explicitHost !== true) return [];
   const host = normalizeStListenHost(input.host) || DEFAULT_ST_LISTEN_HOST;
   // 非法 / 未规范化地址一律按严格回环处理，绝不把任意字符串透传给子进程参数。
   const lanExposed = input.lanExposed === true && (host === '0.0.0.0' || host === '::');
@@ -2162,6 +2175,7 @@ function startSillyTavern(stDir: string, tavernDataDir: string, nodePath: string
       headless: headlessAcp,
       host: stListenHost,
       lanExposed: stListenLanExposed,
+      explicitHost: stListenHostExplicit,
     }),
   ];
 
@@ -2928,6 +2942,15 @@ async function performStReload(): Promise<ReloadStResult> {
       log(`热重启：端口 ${stPort} 尚未释放，仍尝试重新拉起 SillyTavern。`);
     }
 
+    // 热重启前重读 bridge-config.json 中的 stHost，确保控制台切换局域网访问后立即生效。
+    const latestBridgeConfig = readBridgeConfigFile(pluginDataDir);
+    const latestConfigHost = normalizeStListenHost(latestBridgeConfig?.stHost);
+    if (latestConfigHost) {
+      stListenHost = latestConfigHost;
+      stListenLanExposed = latestConfigHost === '0.0.0.0' || latestConfigHost === '::';
+      stListenHostExplicit = true;
+    }
+
     startSillyTavern(runtime.stDir, runtime.tavernDataDir, runtime.nodePath);
     status.state = 'starting-st';
     status.message = '热重启中，正在等待 SillyTavern 就绪…';
@@ -3664,6 +3687,21 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
 
   if (pathname === '/_launcher/reload-st') {
     handleReloadSt(req, res);
+    return;
+  }
+
+  if (pathname === '/_launcher/lan-access') {
+    if (req.method === 'POST') {
+      void handleLanAccessPost(req, res);
+    } else if (req.method === 'GET') {
+      handleLanAccessGet(req, res);
+    } else {
+      if (!isLoopbackAddress(req.socket.remoteAddress)) {
+        sendJson(res, 403, { ok: false, error: 'forbidden' });
+        return;
+      }
+      sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+    }
     return;
   }
 
@@ -6493,7 +6531,7 @@ const CREATE_CONVERSATION_MAX_RESPONSE_BYTES = 1024 * 1024;
 function postCreateConversationOnce(
   method: string,
   payload: Record<string, unknown>,
-  address: { host: string; port: number },
+  address: { host: string; port: number; protocol?: 'http:' | 'https:' },
   csrfToken: string,
   timeoutMs: number,
 ): Promise<{ ok: boolean; status: number; body: string; errorCode?: string }> {
@@ -6509,10 +6547,16 @@ function postCreateConversationOnce(
       settled = true;
       resolve(result);
     };
+    const hostLower = String(address.host ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+    if (!isLoopbackAddress(hostLower) && hostLower !== 'localhost' && !/^127\./.test(hostLower)) {
+      finish({ ok: false, status: 0, body: '', errorCode: 'NON_LOOPBACK_REJECTED' });
+      return;
+    }
     const bodyBuffer = Buffer.from(JSON.stringify(payload ?? {}), 'utf8');
+    const transport = address.protocol === 'https:' ? https : http;
     let request: http.ClientRequest;
     try {
-      request = http.request(
+      request = transport.request(
         {
           host: address.host,
           port: address.port,
@@ -7264,6 +7308,194 @@ function drainRequestBody(req: http.IncomingMessage): void {
   req.resume();
 }
 
+/** 采集本机可用的局域网 IPv4 访问地址（仅本地网卡枚举，零网络请求）。 */
+function collectLocalLanUrls(port: number): string[] {
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return [];
+  const results: string[] = [];
+  const seen = new Set<string>();
+  try {
+    const interfaces = os.networkInterfaces();
+    for (const entries of Object.values(interfaces)) {
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (!entry || entry.internal) continue;
+        const family = String(entry.family);
+        if (family !== 'IPv4' && family !== '4') continue;
+        const ip = String(entry.address ?? '').trim();
+        if (!ip || ip.startsWith('127.') || ip.startsWith('169.254.')) continue;
+        if (seen.has(ip)) continue;
+        seen.add(ip);
+        results.push(ip);
+      }
+    }
+  } catch {
+    return [];
+  }
+  const rank = (ip: string): number => {
+    if (ip.startsWith('192.168.')) return 0;
+    if (ip.startsWith('10.')) return 1;
+    if (/^172\.(?:1[6-9]|2\d|3[01])\./.test(ip)) return 2;
+    return 3;
+  };
+  results.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  return results.map((ip) => `http://${ip}:${port}/`);
+}
+
+/** 原子更新 `<PLUGIN_DATA>/bridge-config.json` 中的 `stHost`（保留全部其它字段，0o600 权限）。 */
+function persistLauncherStHost(host: string): boolean {
+  try {
+    const target = path.join(pluginDataDir, 'bridge-config.json');
+    const existing = readBridgeConfigFile(pluginDataDir) ?? {};
+    writeJsonAtomicSync(target, { ...existing, stHost: host }, { mode: 0o600, pretty: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function buildLanAccessPayload(): Record<string, unknown> {
+  const supported = remoteStTarget === null && fs.existsSync(configPath);
+  const cfg = supported
+    ? readLanAccessStatusFromStConfig(configPath)
+    : { enabled: false, hasPassword: false, username: 'user' };
+  const enabled = supported && (cfg.enabled || stListenLanExposed);
+  const host = enabled ? '0.0.0.0' : '127.0.0.1';
+  return {
+    ok: true,
+    supported,
+    enabled,
+    hasPassword: cfg.hasPassword,
+    username: cfg.username,
+    host,
+    port: stPort,
+    lanUrls: enabled ? collectLocalLanUrls(stPort) : [],
+  };
+}
+
+/** `GET /_launcher/lan-access`：只读局域网开关状态与本机局域网地址列表（绝不含密码）。 */
+function handleLanAccessGet(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+): void {
+  if (!isLoopbackAddress(req.socket.remoteAddress)) {
+    sendJson(res, 403, { ok: false, error: 'forbidden' });
+    return;
+  }
+  if (!verifyLauncherManagementAuth(req, { requireJsonContentType: false })) {
+    sendJson(res, 403, { ok: false, error: 'forbidden' });
+    return;
+  }
+  sendJson(res, 200, buildLanAccessPayload());
+}
+
+/**
+ * `POST /_launcher/lan-access`：写入托管 `config.yaml` 与 `bridge-config.json` 的局域网配置。
+ *
+ * 红线：密码明文只在内存中透传给 `config.yaml`（0o600），绝不写进 `bridge-config.json`、
+ * 绝不写入任何日志、绝不回显在响应体中。
+ */
+async function handleLanAccessPost(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+): Promise<void> {
+  if (!isLoopbackAddress(req.socket.remoteAddress)) {
+    sendJson(res, 403, { ok: false, error: 'forbidden' });
+    return;
+  }
+  if (!verifyLauncherManagementAuth(req, { requireJsonContentType: true })) {
+    sendJson(res, 403, { ok: false, error: 'forbidden' });
+    return;
+  }
+  if (remoteStTarget !== null || !fs.existsSync(configPath)) {
+    sendJson(res, 409, {
+      ok: false,
+      error: 'lan_access_unsupported',
+      message: '当前未由本机 Launcher 托管 config.yaml，暂不支持一键切换局域网访问。',
+    });
+    return;
+  }
+  const body = await readJsonRequestBody(req);
+  if (!body || typeof body.enabled !== 'boolean') {
+    sendJson(res, 400, { ok: false, error: 'invalid_body', message: '请求参数非法。' });
+    return;
+  }
+
+  const enabled = body.enabled;
+  let authMode: LanAccessAuthMode | undefined;
+  let username = '';
+  let password = '';
+
+  if (enabled) {
+    const rawMode = String(body.authMode ?? '').trim();
+    if (rawMode !== 'password' && rawMode !== 'keep_password' && rawMode !== 'no_password') {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'invalid_auth_mode',
+        message: '请选择设置访问密码或确认不设密码后再开启局域网访问。',
+      });
+      return;
+    }
+    authMode = rawMode;
+    if (authMode === 'no_password' && body.confirmNoPassword !== true) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'confirmation_required',
+        message: '不设密码开启局域网访问需要显式确认。',
+      });
+      return;
+    }
+    if (authMode === 'password') {
+      username = String(body.username ?? 'user').trim() || 'user';
+      password = typeof body.password === 'string' ? body.password : '';
+      if (username.length > 64 || /[\u0000-\u001f\u007f]/.test(username)) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_username',
+          message: '用户名长度不能超过 64 位且不能包含控制字符。',
+        });
+        return;
+      }
+      if (!password.trim() || password.length > 128 || /[\u0000-\u001f\u007f]/.test(password)) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'invalid_password',
+          message: '请输入 1–128 位非空访问密码（不能包含控制字符）。',
+        });
+        return;
+      }
+    }
+  }
+
+  const applied = applyLanAccessToStConfig(configPath, {
+    enabled,
+    ...(authMode ? { authMode } : {}),
+    ...(username ? { username } : {}),
+    ...(password ? { password } : {}),
+  });
+  if (!applied.ok) {
+    sendJson(res, applied.error === 'password_not_configured' ? 400 : 500, {
+      ok: false,
+      error: applied.error ?? 'apply_failed',
+      message:
+        applied.error === 'password_not_configured'
+          ? '当前尚未配置访问密码，请先输入密码或选择无密码确认。'
+          : '写入 SillyTavern 配置失败，请检查文件权限后重试。',
+    });
+    return;
+  }
+
+  const nextHost = enabled ? '0.0.0.0' : '127.0.0.1';
+  persistLauncherStHost(nextHost);
+  stListenHost = nextHost;
+  stListenLanExposed = enabled;
+  stListenHostExplicit = true;
+  log(
+    `[_launcher/lan-access] enabled=${enabled ? 'true' : 'false'}` +
+      ` authMode=${authMode ?? 'off'} hasPassword=${applied.hasPassword ? 'true' : 'false'}`,
+  );
+  sendJson(res, 200, buildLanAccessPayload());
+}
+
 /** `POST /_launcher/debug-clear`：清空 Bridge 内存调试缓冲。 */
 async function handleDebugClear(
   req: http.IncomingMessage,
@@ -7880,15 +8112,28 @@ async function main(): Promise<void> {
   // 但仍复用同一套安装 / 配置补丁 / 资产同步 / 子进程托管链路。
   headlessAcp = flags.headlessAcp;
   headlessLauncherPort = flags.launcherPort;
-  stListenHost = flags.stHost;
-  stListenLanExposed = flags.lanExposed;
+  const bridgeConfig = readBridgeConfigFile(pluginDataDir);
+  const configStHost = normalizeStListenHost(bridgeConfig?.stHost);
+  if (flags.explicitHost) {
+    stListenHost = flags.stHost;
+    stListenLanExposed = flags.lanExposed;
+    stListenHostExplicit = true;
+  } else if (configStHost) {
+    stListenHost = configStHost;
+    stListenLanExposed = configStHost === '0.0.0.0' || configStHost === '::';
+    stListenHostExplicit = true;
+  } else {
+    stListenHost = flags.stHost;
+    stListenLanExposed = flags.lanExposed;
+    stListenHostExplicit = false;
+  }
   // 首选起始端口：命令行 `--port` > `bridge-config.json` 的 `stPort` > 18765。
   // 此处只做纯决策；实际可用性探测与顺延在 bootstrap() 内完成，
   // 因此 `stPort` 在探测前保持 0（横幅如实显示「待分配」，绝不预支未验证的端口）。
   stPort = 0;
   preferredStPort = resolvePreferredStPort({
     cliPort: flags.stPort,
-    config: readBridgeConfigFile(pluginDataDir),
+    config: bridgeConfig,
   });
   if (flags.warning) log(flags.warning);
   // 无头独立启动的唯一目的就是在 ACP 模式下直接跑 ST + ACP Bridge：

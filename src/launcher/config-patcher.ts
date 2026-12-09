@@ -31,28 +31,31 @@ export interface PatchStConfigResult {
 }
 
 /**
- * 强制写入的字段（点号路径 → 值）。
+ * 首次初始化新建 `config.yaml` 时写入的安全默认值（点号路径 → 值）。
  *
- * 零开关默认支持局域网 / Tailscale / WireGuard 访问：
- * - `listen: true` + `listenAddress.ipv4: 0.0.0.0` 让 SillyTavern 监听全部
- *   IPv4 网卡，手机在同一局域网内无需任何额外设置即可直达；
- * - `listenAddress.ipv6` 仍保留 `::1`，避免把 IPv6 暴露面一并放开；
- * - `whitelistMode: false` 关闭 IP 白名单限制，并**绝不再覆写** `whitelist`
- *   与 `basicAuthMode`：官方默认 `basicAuthMode: false` 保持不变，
- *   用户若自行启用访问密码也不再被静默改写。
- *
- * 真正的安全边界由 Bridge 服务端插件的 `bridgeSecret` 常量时间校验承担，
- * 与监听地址无关。
+ * 安全基线：
+ * - 默认严格锁定本机回环（`listen: false`、`listenAddress.ipv4: 127.0.0.1`、
+ *   `listenAddress.ipv6: ::1`、`whitelistMode: true`），绝不在公共网络下默认裸奔；
+ * - 不默认关闭 `disableCsrfProtection` 或开启 `securityOverride`（`/v1/*` 已走独立
+ *   回环监听器，无需为了接口连通性牺牲 SillyTavern 原生 CSRF 保护）；
+ * - 仅在首次创建 `config.yaml` 时写入；后续重启绝不覆写用户自行修改的监听地址、
+ *   白名单、密码（`basicAuthMode`）或安全开关。
+ */
+const INITIAL_SAFE_DEFAULTS: ReadonlyArray<[string, unknown]> = [
+  ['listen', false],
+  ['listenAddress.ipv4', '127.0.0.1'],
+  ['listenAddress.ipv6', '::1'],
+  ['whitelistMode', true],
+  ['securityOverride', false],
+  ['disableCsrfProtection', false],
+  ['enableUserAccounts', false],
+];
+
+/**
+ * 每次启动均需保底的插件运行最小字段（绝不触碰监听地址 / 白名单 / 密码 / CSRF）。
  */
 const ENFORCED_FIELDS: ReadonlyArray<[string, unknown]> = [
-  ['listen', true],
-  ['listenAddress.ipv4', '0.0.0.0'],
-  ['listenAddress.ipv6', '::1'],
-  ['whitelistMode', false],
-  ['securityOverride', true],
   ['enableServerPlugins', true],
-  ['disableCsrfProtection', true],
-  ['enableUserAccounts', false],
   ['browserLaunch.enabled', false],
 ];
 
@@ -150,6 +153,11 @@ export function patchStConfig(
 
   doc.set('dataRoot', options.dataRoot);
   doc.set('port', options.port);
+  if (!exists) {
+    for (const [keyPath, value] of INITIAL_SAFE_DEFAULTS) {
+      doc.setIn(keyPath.split('.'), value);
+    }
+  }
   for (const [keyPath, value] of ENFORCED_FIELDS) {
     doc.setIn(keyPath.split('.'), value);
   }
@@ -177,4 +185,136 @@ export function readPatchedConfig(
   } catch {
     return null;
   }
+}
+
+/** 控制台一键切换局域网访问的认证模式。 */
+export type LanAccessAuthMode = 'password' | 'keep_password' | 'no_password';
+
+/** 局域网访问状态只读快照（绝不包含密码明文）。 */
+export interface StLanAccessStatus {
+  enabled: boolean;
+  hasPassword: boolean;
+  username: string;
+}
+
+/** 读取 `config.yaml` 当前局域网监听与密码保护状态（绝不返回密码原文）。 */
+export function readLanAccessStatusFromStConfig(
+  configPath: string,
+): StLanAccessStatus {
+  const parsed = readPatchedConfig(configPath);
+  if (!parsed) {
+    return { enabled: false, hasPassword: false, username: 'user' };
+  }
+  const listen = parsed.listen === true;
+  const listenAddr =
+    parsed.listenAddress && typeof parsed.listenAddress === 'object'
+      ? (parsed.listenAddress as Record<string, unknown>)
+      : {};
+  const ipv4 = typeof listenAddr.ipv4 === 'string' ? listenAddr.ipv4.trim() : '';
+  const ipv6 = typeof listenAddr.ipv6 === 'string' ? listenAddr.ipv6.trim() : '';
+  const enabled = listen && (ipv4 === '0.0.0.0' || ipv6 === '::');
+  const hasPassword = parsed.basicAuthMode === true;
+  const authUser =
+    parsed.basicAuthUser && typeof parsed.basicAuthUser === 'object'
+      ? (parsed.basicAuthUser as Record<string, unknown>)
+      : {};
+  const rawUser = typeof authUser.username === 'string' ? authUser.username.trim() : '';
+  return {
+    enabled,
+    hasPassword,
+    username: rawUser || 'user',
+  };
+}
+
+export interface ApplyLanAccessInput {
+  enabled: boolean;
+  authMode?: LanAccessAuthMode;
+  username?: string;
+  password?: string;
+}
+
+export interface ApplyLanAccessResult extends StLanAccessStatus {
+  ok: boolean;
+  error?: string;
+}
+
+/**
+ * 显式切换托管 `config.yaml` 的局域网访问状态与访问密码（原地保留注释与其它配置，0o600 原子落盘）。
+ *
+ * - `enabled: true` + `authMode: 'password'`：开启 `0.0.0.0` + 写入 `basicAuthMode: true` 与 `basicAuthUser`，`securityOverride: false`；
+ * - `enabled: true` + `authMode: 'keep_password'`：要求已有 `basicAuthMode: true`，保留现有密码并开启 `0.0.0.0`；
+ * - `enabled: true` + `authMode: 'no_password'`：经用户明确确认后关闭白名单并置 `securityOverride: true`（防 ST 拒启）；
+ * - `enabled: false`：收回 `127.0.0.1` + `whitelistMode: true` + `securityOverride: false`（保留原有密码配置）。
+ */
+export function applyLanAccessToStConfig(
+  configPath: string,
+  input: ApplyLanAccessInput,
+): ApplyLanAccessResult {
+  if (!fs.existsSync(configPath)) {
+    return {
+      ok: false,
+      enabled: false,
+      hasPassword: false,
+      username: 'user',
+      error: 'config_not_found',
+    };
+  }
+  const sourceText = stripBom(fs.readFileSync(configPath, 'utf8'));
+  const doc = YAML.parseDocument(sourceText, { keepSourceTokens: true });
+  if (doc.errors.length > 0) {
+    return {
+      ok: false,
+      enabled: false,
+      hasPassword: false,
+      username: 'user',
+      error: 'config_parse_error',
+    };
+  }
+
+  const current = readLanAccessStatusFromStConfig(configPath);
+  if (input.enabled) {
+    const mode: LanAccessAuthMode = input.authMode ?? 'no_password';
+    if (mode === 'keep_password' && !current.hasPassword) {
+      return {
+        ok: false,
+        ...current,
+        error: 'password_not_configured',
+      };
+    }
+    doc.setIn(['listen'], true);
+    doc.setIn(['listenAddress', 'ipv4'], '0.0.0.0');
+    doc.setIn(['whitelistMode'], false);
+    if (mode === 'password') {
+      const username = String(input.username ?? '').trim() || 'user';
+      const password = String(input.password ?? '');
+      if (!password) {
+        return {
+          ok: false,
+          ...current,
+          error: 'password_required',
+        };
+      }
+      doc.setIn(['basicAuthMode'], true);
+      doc.setIn(['basicAuthUser', 'username'], username);
+      doc.setIn(['basicAuthUser', 'password'], password);
+      doc.setIn(['securityOverride'], false);
+    } else if (mode === 'keep_password') {
+      doc.setIn(['securityOverride'], false);
+    } else {
+      doc.setIn(['basicAuthMode'], false);
+      doc.setIn(['securityOverride'], true);
+    }
+  } else {
+    doc.setIn(['listen'], false);
+    doc.setIn(['listenAddress', 'ipv4'], '127.0.0.1');
+    doc.setIn(['whitelistMode'], true);
+    doc.setIn(['securityOverride'], false);
+  }
+
+  const nextText = doc.toString({ lineWidth: 0 });
+  if (nextText !== sourceText) {
+    writeFileAtomic(configPath, nextText);
+  }
+  const updated = readLanAccessStatusFromStConfig(configPath);
+  return { ok: true, ...updated };
 }

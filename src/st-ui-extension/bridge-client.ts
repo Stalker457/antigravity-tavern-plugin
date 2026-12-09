@@ -871,6 +871,38 @@ export interface RestartServiceResponse {
   message?: string;
 }
 
+/** 控制台局域网访问认证模式。 */
+export type LanAccessAuthMode = 'password' | 'keep_password' | 'no_password';
+
+/** `GET /ui/lan-access` 响应体（绝不含密码原文）。 */
+export interface LanAccessStatusResponse {
+  ok: boolean;
+  supported: boolean;
+  enabled: boolean;
+  hasPassword: boolean;
+  username: string;
+  host: string;
+  port: number;
+  lanUrls: string[];
+  loopbackClient: boolean;
+  message?: string;
+}
+
+/** `POST /ui/lan-access` 请求载荷。 */
+export interface LanAccessUpdateRequest {
+  enabled: boolean;
+  authMode?: LanAccessAuthMode;
+  username?: string;
+  password?: string;
+  confirmNoPassword?: boolean;
+}
+
+/** `POST /ui/lan-access` 响应体。 */
+export interface LanAccessUpdateResponse extends LanAccessStatusResponse {
+  restarting?: boolean;
+  error?: string;
+}
+
 /* ------------------------------------------------------------------ *
  * 「扩展程序菜单」契约（暂停 / 开启 / 版本自检）
  *
@@ -5426,6 +5458,94 @@ export class BridgeClient {
       };
     } catch (error) {
       return { ok: false, message: formatBridgeRequestError(error) };
+    }
+  }
+
+  /** 查询本机托管 SillyTavern 的局域网访问状态（`GET /ui/lan-access`）。 */
+  async getLanAccessStatus(): Promise<LanAccessStatusResponse> {
+    try {
+      const response = await requestJson<Record<string, unknown>>(
+        '/ui/lan-access',
+        { method: 'GET' },
+        { acceptErrorBody: true, timeoutMs: 6_000 },
+      );
+      return {
+        ok: response?.ok === true,
+        supported: response?.supported === true,
+        enabled: response?.enabled === true,
+        hasPassword: response?.hasPassword === true,
+        username:
+          typeof response?.username === 'string' && response.username.trim()
+            ? response.username.trim()
+            : 'user',
+        host: typeof response?.host === 'string' ? response.host : '127.0.0.1',
+        port: Number.isFinite(Number(response?.port)) ? Number(response.port) : 0,
+        lanUrls: Array.isArray(response?.lanUrls)
+          ? response.lanUrls.filter((item): item is string => typeof item === 'string')
+          : [],
+        loopbackClient: response?.loopbackClient !== false,
+        ...(typeof response?.message === 'string' && response.message.trim()
+          ? { message: response.message.trim() }
+          : {}),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        supported: false,
+        enabled: false,
+        hasPassword: false,
+        username: 'user',
+        host: '127.0.0.1',
+        port: 0,
+        lanUrls: [],
+        loopbackClient: true,
+        message: formatBridgeRequestError(error),
+      };
+    }
+  }
+
+  /** 切换本机托管 SillyTavern 的局域网访问并触发热重启（`POST /ui/lan-access`）。 */
+  async setLanAccess(payload: LanAccessUpdateRequest): Promise<LanAccessUpdateResponse> {
+    try {
+      const response = await requestJson<Record<string, unknown>>(
+        '/ui/lan-access',
+        { method: 'POST', body: JSON.stringify(payload ?? {}) },
+        { acceptErrorBody: true, timeoutMs: 15_000 },
+      );
+      const message = String(response?.message ?? '').trim();
+      const error = String(response?.error ?? '').trim();
+      return {
+        ok: response?.ok === true,
+        supported: response?.supported === true,
+        enabled: response?.enabled === true,
+        hasPassword: response?.hasPassword === true,
+        username:
+          typeof response?.username === 'string' && response.username.trim()
+            ? response.username.trim()
+            : 'user',
+        host: typeof response?.host === 'string' ? response.host : '127.0.0.1',
+        port: Number.isFinite(Number(response?.port)) ? Number(response.port) : 0,
+        lanUrls: Array.isArray(response?.lanUrls)
+          ? response.lanUrls.filter((item): item is string => typeof item === 'string')
+          : [],
+        loopbackClient: response?.loopbackClient !== false,
+        restarting: response?.restarting === true,
+        ...(error ? { error } : {}),
+        ...(message ? { message } : {}),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        supported: false,
+        enabled: false,
+        hasPassword: false,
+        username: 'user',
+        host: '127.0.0.1',
+        port: 0,
+        lanUrls: [],
+        loopbackClient: true,
+        message: formatBridgeRequestError(error),
+      };
     }
   }
 

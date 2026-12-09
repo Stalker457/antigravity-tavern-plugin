@@ -5857,3 +5857,66 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
     font-size: 10.5px;
   }
 }
+
+/* 控制中心：局域网访问一键开关与密码引导面板（仅作用域于 #agy-console-modal） */
+#agy-console-modal .agy-console-lan-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+#agy-console-modal .agy-console-lan-wizard {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(15, 23, 42, 0.45);
+}
+
+#agy-console-modal .agy-console-lan-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+#agy-console-modal .agy-console-lan-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: rgba(15, 23, 42, 0.72);
+  color: inherit;
+  font-size: 12px;
+}
+
+#agy-console-modal .agy-console-lan-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+#agy-console-modal .agy-console-lan-urls {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+#agy-console-modal .agy-console-lan-url-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: rgba(15, 23, 42, 0.35);
+  font-size: 11.5px;
+  word-break: break-all;
+}

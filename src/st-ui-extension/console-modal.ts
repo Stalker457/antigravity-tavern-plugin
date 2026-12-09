@@ -48,6 +48,10 @@ import {
   type OfficialQuotaPool,
   type OfficialQuotaSnapshot,
   type OfficialQuotaWindow,
+  type LanAccessAuthMode,
+  type LanAccessStatusResponse,
+  type LanAccessUpdateRequest,
+  type LanAccessUpdateResponse,
   type RestartServiceResponse,
 } from './bridge-client.js';
 import { ACP_MODE_NOTICE_TEXT, ENGINE_MODE_CONFIRM_NOTICE_TEXT } from './ui-lock.js';
@@ -1464,7 +1468,8 @@ export type ConsoleModalClient = Pick<
   | 'getAcpLogs'
   | 'clearAcpLogs'
   | 'setAcpDiagnosticDebug'
->;
+> &
+  Partial<Pick<BridgeClient, 'getLanAccessStatus' | 'setLanAccess'>>;
 
 /** 弹窗可更新的状态字段。 */
 export interface ConsoleModalStatePatch {
@@ -1560,6 +1565,10 @@ export interface ConsoleModalOptions extends ConsoleModalStatePatch {
     | Promise<RestartServiceResponse>
     | RestartServiceResponse
     | void;
+  /** 可选局域网访问状态拉取钩子（缺省走 client.getLanAccessStatus）。 */
+  fetchLanAccessStatus?: () => Promise<LanAccessStatusResponse>;
+  /** 可选局域网访问切换钩子（缺省走 client.setLanAccess）。 */
+  updateLanAccess?: (payload: LanAccessUpdateRequest) => Promise<LanAccessUpdateResponse>;
   /**
    * 「调用明细」某一行的提示词查看回调（缺省不启用行点击）。
    *
@@ -1777,6 +1786,14 @@ export function createConsoleModal(
   let engineMode: 'acp' | 'safe' = options.engineMode === 'acp' ? 'acp' : 'safe';
   let lockedByEnv = options.lockedByEnv === true;
   let canRestartService = options.canRestartService === true;
+  let lanAccess: LanAccessStatusResponse | null = null;
+  let lanAccessLoading = false;
+  let lanAccessBusy = false;
+  let lanWizardMode: 'closed' | 'enable' | 'disable' = 'closed';
+  let lanAuthChoice: 'password' | 'no_password' = 'password';
+  let lanUsernameDraft = 'user';
+  let lanPasswordDraft = '';
+  let lanNotice: { kind: 'ok' | 'error'; text: string } | null = null;
   let acpSessionId = String(options.acpSessionId ?? '').trim();
   let bindingSummary = String(options.bindingSummary ?? '').trim();
   let contextUsage = normalizeAcpContextUsage(options.contextUsage);
@@ -4422,8 +4439,397 @@ export function createConsoleModal(
     render();
   };
 
+  const loadLanAccessStatus = async (): Promise<void> => {
+    if (disposed || lanAccessLoading) return;
+    const fetcher =
+      typeof options.fetchLanAccessStatus === 'function'
+        ? options.fetchLanAccessStatus
+        : typeof client?.getLanAccessStatus === 'function'
+          ? () => client.getLanAccessStatus!()
+          : null;
+    if (!fetcher) return;
+    lanAccessLoading = true;
+    try {
+      const result = await fetcher();
+      if (disposed) return;
+      if (result && typeof result === 'object') {
+        lanAccess = result;
+        if (lanWizardMode === 'closed' && result.username) {
+          lanUsernameDraft = result.username;
+        }
+      }
+    } catch {
+      // 探测失败静默降级，绝不阻断控制中心其它卡片。
+    } finally {
+      lanAccessLoading = false;
+      if (!disposed && opened && activeTab === 'control') render();
+    }
+  };
+
+  const submitLanAccess = async (payload: LanAccessUpdateRequest): Promise<void> => {
+    if (disposed || lanAccessBusy || restarting) return;
+    const updater =
+      typeof options.updateLanAccess === 'function'
+        ? options.updateLanAccess
+        : typeof client?.setLanAccess === 'function'
+          ? (req: LanAccessUpdateRequest) => client.setLanAccess!(req)
+          : null;
+    if (!updater) {
+      lanNotice = { kind: 'error', text: '当前环境不支持在此修改局域网访问' };
+      render();
+      return;
+    }
+    lanAccessBusy = true;
+    lanNotice = null;
+    render();
+    let result: LanAccessUpdateResponse | null = null;
+    try {
+      result = await updater(payload);
+    } catch {
+      result = {
+        ok: false,
+        supported: false,
+        enabled: lanAccess?.enabled === true,
+        hasPassword: lanAccess?.hasPassword === true,
+        username: lanAccess?.username || 'user',
+        host: lanAccess?.host || '127.0.0.1',
+        port: lanAccess?.port || 0,
+        lanUrls: lanAccess?.lanUrls || [],
+        loopbackClient: true,
+        message: '更新局域网配置失败，请稍后重试',
+      };
+    }
+    if (disposed) return;
+    lanAccessBusy = false;
+    if (!result || result.ok !== true) {
+      const msg = result?.message || '更新局域网配置失败，请稍后重试';
+      lanNotice = { kind: 'error', text: msg };
+      toast(msg);
+      render();
+      return;
+    }
+    lanAccess = {
+      ok: true,
+      supported: result.supported,
+      enabled: result.enabled,
+      hasPassword: result.hasPassword,
+      username: result.username || 'user',
+      host: result.host || '127.0.0.1',
+      port: result.port || 0,
+      lanUrls: Array.isArray(result.lanUrls) ? result.lanUrls : [],
+      loopbackClient: result.loopbackClient !== false,
+    };
+    lanUsernameDraft = lanAccess.username;
+    lanPasswordDraft = '';
+    lanWizardMode = 'closed';
+    lanNotice = {
+      kind: 'ok',
+      text: result.enabled
+        ? '已保存局域网访问配置，正在重启服务生效…'
+        : '已关闭局域网访问，正在重启服务生效…',
+    };
+    if (result.restarting === true) {
+      restarting = true;
+      restartReady = false;
+      if (restartWatchdog !== null) {
+        clearTimeout(restartWatchdog);
+        restartWatchdog = null;
+      }
+      restartWatchdog = setTimeout(() => {
+        restartWatchdog = null;
+        if (disposed || !restarting) return;
+        restarting = false;
+        toast('服务重连超时，请稍后手动刷新页面');
+        render();
+      }, 45_000);
+    }
+    toast(lanNotice.text);
+    render();
+  };
+
+  const renderLanAccessBlock = (): HTMLElement => {
+    const block = createNode(doc, 'div', 'agy-console-lan-block');
+    const row = createNode(doc, 'div', 'agy-console-option-row');
+    const textWrap = createNode(doc, 'div', 'agy-console-option-text');
+    const enabled = lanAccess?.enabled === true;
+    const supported = canRestartService && (lanAccess === null || lanAccess.supported === true);
+    const loopbackClient = lanAccess?.loopbackClient !== false;
+    const statusSuffix = enabled
+      ? lanAccess?.hasPassword
+        ? '（已开启 · 密码保护）'
+        : '（已开启 · 无密码）'
+      : '（仅本机 127.0.0.1）';
+
+    textWrap.append(
+      createNode(doc, 'span', 'agy-console-option-title', '局域网访问' + statusSuffix),
+      createNode(
+        doc,
+        'p',
+        'agy-console-option-desc',
+        '开启后允许同局域网手机或平板访问本机酒馆（/v1 模型接口仍严格锁定本机）。',
+      ),
+    );
+
+    const switchWrap = createNode(doc, 'label', 'agy-console-switch');
+    const toggle = createNode(doc, 'input', 'agy-console-switch-input');
+    toggle.id = 'agy-console-lan-toggle';
+    toggle.type = 'checkbox';
+    toggle.checked = enabled || lanWizardMode === 'enable';
+    toggle.disabled = !supported || !loopbackClient || lanAccessBusy || restarting;
+    toggle.dataset.agyAction = 'lan-access-toggle';
+    toggle.setAttribute('aria-label', '局域网访问开关');
+    toggle.setAttribute('aria-checked', toggle.checked ? 'true' : 'false');
+    const track = createNode(doc, 'span', 'agy-console-switch-track');
+    track.append(createNode(doc, 'i', 'agy-console-switch-knob'));
+    toggle.addEventListener('change', () => {
+      if (!supported || !loopbackClient || lanAccessBusy || restarting) return;
+      lanNotice = null;
+      if (!enabled) {
+        lanWizardMode = lanWizardMode === 'enable' ? 'closed' : 'enable';
+        lanAuthChoice = 'password';
+        lanPasswordDraft = '';
+      } else {
+        lanWizardMode = lanWizardMode === 'disable' ? 'closed' : 'disable';
+      }
+      render();
+    });
+    switchWrap.append(toggle, track);
+    row.append(textWrap, switchWrap);
+    block.append(row);
+
+    if (!supported) {
+      block.append(
+        createNode(
+          doc,
+          'p',
+          'agy-console-hint',
+          '当前由外部酒馆或 Docker 托管，请在其启动参数或 config.yaml 中调整监听地址。',
+        ),
+      );
+    } else if (!loopbackClient) {
+      block.append(
+        createNode(
+          doc,
+          'p',
+          'agy-console-hint',
+          '为保护本机安全，请在本机浏览器中修改局域网访问设置。',
+        ),
+      );
+    }
+
+    if (lanWizardMode === 'enable' && supported && loopbackClient) {
+      const wizard = createNode(doc, 'div', 'agy-console-lan-wizard');
+      wizard.dataset.agyLanWizard = 'enable';
+      wizard.append(
+        createNode(
+          doc,
+          'p',
+          'agy-console-option-title',
+          '开启局域网访问前，是否设置访问密码？',
+        ),
+      );
+      const seg = createNode(doc, 'div', 'agy-console-segmented');
+      const btnPass = createButton(
+        doc,
+        'agy-console-segment' + (lanAuthChoice === 'password' ? ' is-active' : ''),
+        '设置密码（推荐）',
+      );
+      btnPass.dataset.agyLanChoice = 'password';
+      btnPass.addEventListener('click', () => {
+        lanAuthChoice = 'password';
+        lanNotice = null;
+        render();
+      });
+      const btnNoPass = createButton(
+        doc,
+        'agy-console-segment' + (lanAuthChoice === 'no_password' ? ' is-active' : ''),
+        '不设密码（关闭白名单）',
+      );
+      btnNoPass.dataset.agyLanChoice = 'no_password';
+      btnNoPass.addEventListener('click', () => {
+        lanAuthChoice = 'no_password';
+        lanNotice = null;
+        render();
+      });
+      seg.append(btnPass, btnNoPass);
+      wizard.append(seg);
+
+      if (lanAuthChoice === 'password') {
+        if (lanAccess?.hasPassword) {
+          const keepNote = createNode(
+            doc,
+            'p',
+            'agy-console-hint',
+            '当前已配置 SillyTavern 访问密码，可直接沿用，也可在此输入新密码更新。',
+          );
+          const keepBtn = createButton(doc, 'agy-console-btn', '沿用已有密码并开启（将重启服务）');
+          keepBtn.dataset.agyAction = 'lan-confirm-keep-password';
+          keepBtn.disabled = lanAccessBusy || restarting;
+          keepBtn.addEventListener('click', () => {
+            void submitLanAccess({ enabled: true, authMode: 'keep_password' });
+          });
+          wizard.append(keepNote, keepBtn);
+        }
+        const fields = createNode(doc, 'div', 'agy-console-lan-fields');
+        const userInput = createNode(doc, 'input', 'agy-console-lan-input');
+        userInput.type = 'text';
+        userInput.value = lanUsernameDraft;
+        userInput.placeholder = '访问用户名（默认 user）';
+        userInput.dataset.agyField = 'lan-username';
+        userInput.addEventListener('input', () => {
+          lanUsernameDraft = userInput.value;
+        });
+        const passInput = createNode(doc, 'input', 'agy-console-lan-input');
+        passInput.type = 'password';
+        passInput.value = lanPasswordDraft;
+        passInput.placeholder = '输入访问密码（仅写入本机 config.yaml）';
+        passInput.dataset.agyField = 'lan-password';
+        passInput.addEventListener('input', () => {
+          lanPasswordDraft = passInput.value;
+        });
+        fields.append(userInput, passInput);
+        wizard.append(fields);
+
+        const actions = createNode(doc, 'div', 'agy-console-lan-actions');
+        const submitBtn = createButton(
+          doc,
+          'agy-console-btn agy-console-primary',
+          '保存密码并开启（将重启服务）',
+        );
+        submitBtn.dataset.agyAction = 'lan-confirm-password';
+        submitBtn.disabled = lanAccessBusy || restarting;
+        submitBtn.addEventListener('click', () => {
+          if (!lanPasswordDraft.trim()) {
+            lanNotice = { kind: 'error', text: '请输入非空访问密码，或切换为「不设密码」确认开启。' };
+            render();
+            return;
+          }
+          void submitLanAccess({
+            enabled: true,
+            authMode: 'password',
+            username: lanUsernameDraft.trim() || 'user',
+            password: lanPasswordDraft,
+          });
+        });
+        const cancelBtn = createButton(doc, 'agy-console-btn', '取消');
+        cancelBtn.dataset.agyAction = 'lan-cancel';
+        cancelBtn.addEventListener('click', () => {
+          lanWizardMode = 'closed';
+          lanPasswordDraft = '';
+          lanNotice = null;
+          render();
+        });
+        actions.append(submitBtn, cancelBtn);
+        wizard.append(actions);
+      } else {
+        wizard.append(
+          createNode(
+            doc,
+            'p',
+            'agy-console-risk-note',
+            '不设密码将自动关闭 SillyTavern IP 白名单，同局域网内任意设备均可直接打开本机酒馆页面（仅限可信家庭局域网，公共 Wi-Fi 请勿使用）。',
+          ),
+        );
+        const actions = createNode(doc, 'div', 'agy-console-lan-actions');
+        const confirmNoPassBtn = createButton(
+          doc,
+          'agy-console-btn agy-console-danger',
+          '确认不设密码并开启（将重启服务）',
+        );
+        confirmNoPassBtn.dataset.agyAction = 'lan-confirm-no-password';
+        confirmNoPassBtn.disabled = lanAccessBusy || restarting;
+        confirmNoPassBtn.addEventListener('click', () => {
+          void submitLanAccess({
+            enabled: true,
+            authMode: 'no_password',
+            confirmNoPassword: true,
+          });
+        });
+        const cancelBtn = createButton(doc, 'agy-console-btn', '取消');
+        cancelBtn.dataset.agyAction = 'lan-cancel';
+        cancelBtn.addEventListener('click', () => {
+          lanWizardMode = 'closed';
+          lanNotice = null;
+          render();
+        });
+        actions.append(confirmNoPassBtn, cancelBtn);
+        wizard.append(actions);
+      }
+      block.append(wizard);
+    } else if (lanWizardMode === 'disable' && supported && loopbackClient) {
+      const wizard = createNode(doc, 'div', 'agy-console-lan-wizard');
+      wizard.dataset.agyLanWizard = 'disable';
+      wizard.append(
+        createNode(
+          doc,
+          'p',
+          'agy-console-option-desc',
+          '关闭局域网访问将收回监听至本机 127.0.0.1 并恢复 IP 白名单，确认后将自动重启服务生效。',
+        ),
+      );
+      const actions = createNode(doc, 'div', 'agy-console-lan-actions');
+      const confirmOffBtn = createButton(
+        doc,
+        'agy-console-btn agy-console-primary',
+        '确认关闭并重启服务',
+      );
+      confirmOffBtn.dataset.agyAction = 'lan-confirm-disable';
+      confirmOffBtn.disabled = lanAccessBusy || restarting;
+      confirmOffBtn.addEventListener('click', () => {
+        void submitLanAccess({ enabled: false });
+      });
+      const cancelBtn = createButton(doc, 'agy-console-btn', '取消');
+      cancelBtn.dataset.agyAction = 'lan-cancel';
+      cancelBtn.addEventListener('click', () => {
+        lanWizardMode = 'closed';
+        lanNotice = null;
+        render();
+      });
+      actions.append(confirmOffBtn, cancelBtn);
+      wizard.append(actions);
+      block.append(wizard);
+    }
+
+    if (enabled && Array.isArray(lanAccess?.lanUrls) && lanAccess.lanUrls.length > 0) {
+      const urlsWrap = createNode(doc, 'div', 'agy-console-lan-urls');
+      for (const lanUrl of lanAccess.lanUrls) {
+        const urlRow = createNode(doc, 'div', 'agy-console-lan-url-row');
+        urlRow.append(createNode(doc, 'span', '', lanUrl));
+        const copyBtn = createButton(doc, 'agy-console-btn', '复制地址');
+        copyBtn.dataset.agyAction = 'lan-copy-url';
+        copyBtn.addEventListener('click', () => {
+          void copyToClipboard(lanUrl)
+            .then((copied) => {
+              if (disposed) return;
+              toast(copied ? '局域网地址已复制' : '请手动选中地址复制');
+            })
+            .catch(() => {
+              if (!disposed) toast('请手动选中地址复制');
+            });
+        });
+        urlRow.append(copyBtn);
+        urlsWrap.append(urlRow);
+      }
+      block.append(urlsWrap);
+    }
+
+    if (lanNotice) {
+      block.append(
+        createNode(
+          doc,
+          'p',
+          lanNotice.kind === 'ok' ? 'agy-console-ok' : 'agy-console-error',
+          lanNotice.text,
+        ),
+      );
+    }
+
+    return block;
+  };
+
   const renderServiceCard = (): HTMLElement => {
     const { card, content } = sectionCard('服务管理');
+    content.append(renderLanAccessBlock());
     const button = createButton(
       doc,
       'agy-console-btn agy-console-restart',
@@ -5599,8 +6005,11 @@ export function createConsoleModal(
     // 仅在打开弹窗时单次请求当前 Tab 对应数据（绝不轮询）。
     if (activeTab === 'usage') void loadUsage(period);
     if (activeTab === 'details') void loadDetails(detailsPeriod);
-    // 控制中心：同样只在真正打开时单次拉取网页登录状态（绝不后台轮询）。
-    if (activeTab === 'control') void loadAuthStatus();
+    // 控制中心：同样只在真正打开时单次拉取网页登录与局域网状态（绝不后台轮询）。
+    if (activeTab === 'control') {
+      void loadAuthStatus();
+      void loadLanAccessStatus();
+    }
     // 诊断日志：只在真正打开且停在该 Tab 时单次拉取（绝不后台轮询）。
     if (activeTab === 'logs') void loadLogs();
   };
@@ -5620,6 +6029,8 @@ export function createConsoleModal(
     doc.removeEventListener('keydown', onDocumentKeyDown);
     restartArmedUntil = 0;
     clearArmedUntil = 0;
+    lanWizardMode = 'closed';
+    lanPasswordDraft = '';
     // 关窗即取消「每轮无状态」的确认态：绝不让武装窗口跨窗口残留。
     clearStatelessConfirm();
     keepAliveEditing = false;
@@ -5654,8 +6065,11 @@ export function createConsoleModal(
     // 切换 Tab 时单次按需请求对应数据（绝不轮询）。
     if (next === 'usage') void loadUsage(period);
     if (next === 'details') void loadDetails(detailsPeriod);
-    // 切到控制中心：单次拉取网页登录状态，绝不重复轮询。
-    if (next === 'control') void loadAuthStatus();
+    // 切到控制中心：单次拉取网页登录与局域网状态，绝不重复轮询。
+    if (next === 'control') {
+      void loadAuthStatus();
+      void loadLanAccessStatus();
+    }
     // 切到诊断日志：单次按需拉取，同样绝不重复轮询。
     if (next === 'logs') void loadLogs();
   };
@@ -5800,6 +6214,7 @@ export function createConsoleModal(
         clearTimeout(restartWatchdog);
         restartWatchdog = null;
       }
+      void loadLanAccessStatus();
       if (opened) render();
       toast(CONSOLE_RESTART_READY_TEXT);
     },
