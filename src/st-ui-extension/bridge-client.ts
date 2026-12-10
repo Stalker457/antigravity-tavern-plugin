@@ -7,12 +7,29 @@
 
 import type { PresetSnapshot, StaleBindingNotice } from '../shared/protocol.js';
 import {
+  getCompiledStats,
+  normalizePromptLayersConfig,
+} from '../shared/prompt-layers.js';
+import type {
+  AcpPromptLayersApiPayload,
+  AcpPromptLayersChatOverrideRequest,
+  AcpPromptLayersChatScopeOption,
+  AcpPromptLayersConfig,
+  PromptLayersScope,
+} from '../shared/prompt-layers.js';
+import {
   effectivePayloadConversationId,
   isNavigationOnlyGlobalPayload,
   readConversationId,
 } from './conversation-scope.js';
 
 export type { PresetSnapshot, StaleBindingNotice };
+export type { AcpPromptLayersApiPayload, AcpPromptLayersConfig };
+export type {
+  AcpPromptLayersChatOverrideRequest,
+  AcpPromptLayersChatScopeOption,
+  PromptLayersScope,
+};
 
 export const BRIDGE_API_BASE = '/api/plugins/agy-tavern-bridge';
 
@@ -1380,6 +1397,180 @@ export function normalizeAcpKeepAliveNowRequest(
     request.modeOverride = raw.modeOverride;
   }
   return request;
+}
+
+/* ------------------------------------------------------------------ *
+ * 提示词编排（AcpPromptLayers）HTTP 契约
+ * ------------------------------------------------------------------ */
+
+/** 提示词编排写请求被拒时的结构化错误（`code` 为服务端脱敏枚举码）。 */
+export class PromptLayersRequestError extends Error {
+  /** 服务端返回的机器可读错误码（缺失时为空串）。 */
+  readonly code: string;
+
+  constructor(message: string, code = '') {
+    super(message);
+    this.name = 'PromptLayersRequestError';
+    this.code = code;
+  }
+}
+
+/** `AGENTS.md` 超出 24,000 B 的错误码（与共享引擎 / 服务端逐字对齐）。 */
+export const PROMPT_LAYERS_AGENTS_TOO_LARGE = 'AGENTS_MD_TOO_LARGE';
+
+/** 提示词编排接口的默认读超时（纯按需单次请求）。 */
+const PROMPT_LAYERS_FETCH_TIMEOUT_MS = 10_000;
+/** 提示词编排接口的默认写超时。 */
+const PROMPT_LAYERS_SAVE_TIMEOUT_MS = 12_000;
+
+/**
+ * `fetchPromptLayers` 的可选作用域参数。
+ *
+ * 兼容红线：旧调用 `fetchPromptLayers()` / `fetchPromptLayers('chat-A')`
+ * 必须逐字节保持原请求形态，对象形式才启用 `?scope=...&chatKey=...`。
+ */
+export interface PromptLayersFetchOptions {
+  scope?: PromptLayersScope;
+  chatKey?: string;
+}
+
+/**
+ * `savePromptLayers` 的可选作用域参数。
+ *
+ * 兼容红线：旧的纯字符串 `chatKey` 仍只拼查询串、不改请求体，
+ * 只有对象形式才把 `scope` / `chatKey` / `chatLabel` 写进请求体。
+ */
+export interface PromptLayersSaveOptions {
+  scope?: PromptLayersScope;
+  chatKey?: string;
+  chatLabel?: string;
+}
+
+/**
+ * 归一化单个酒馆对话的专属定制候选（防御缺省 / 脏字段 / 重复项）。
+ *
+ * 红线：绝不为脏条目伪造对话键；标题缺失时回落对话键本身，保证下拉框
+ * 每一项都有可读文案（但绝不改写业务键）。
+ */
+function normalizeAcpPromptLayersChatScopes(
+  value: readonly unknown[],
+): AcpPromptLayersChatScopeOption[] {
+  const result: AcpPromptLayersChatScopeOption[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const chatKey =
+      typeof record.chatKey === 'string' ? record.chatKey.trim() : '';
+    if (!chatKey || seen.has(chatKey)) continue;
+    seen.add(chatKey);
+    const label = typeof record.label === 'string' ? record.label.trim() : '';
+    result.push({
+      chatKey,
+      label: label || chatKey,
+      hasOverride: record.hasOverride === true,
+      isActive: record.isActive === true,
+      hasActiveSession: record.hasActiveSession === true,
+    });
+  }
+  return result;
+}
+
+/** 构造提示词编排读 / 写请求的查询串（`?scope=...&chatKey=...`，空值自动省略）。 */
+function buildPromptLayersQuery(options: {
+  scope?: PromptLayersScope;
+  chatKey?: string;
+}): string {
+  const params: string[] = [];
+  const scope =
+    options.scope === 'chat'
+      ? 'chat'
+      : options.scope === 'global'
+        ? 'global'
+        : '';
+  const chatKey =
+    typeof options.chatKey === 'string' ? options.chatKey.trim() : '';
+  if (scope) params.push('scope=' + encodeURIComponent(scope));
+  if (chatKey) params.push('chatKey=' + encodeURIComponent(chatKey));
+  return params.length > 0 ? '?' + params.join('&') : '';
+}
+
+/**
+ * 归一化提示词编排载荷（`GET` / `PUT /ui/acp/prompt-layers` 共用）。
+ *
+ * 红线：
+ * - 配置一律走共享引擎 `normalizePromptLayersConfig`，结构漂移按空配置收口，
+ *   绝不让脏数据打断渲染；
+ * - 体积统计缺失 / 不可信时由共享引擎就地重算，前后端口径恒一致；
+ * - Wave 2 新增的会话作用域字段**只有服务端明确下发时才写入**：老服务端 /
+ *   老 mock 的 `undefined` 语义必须完整保留，前端据此回落到传统单套可编辑模式。
+ */
+export function normalizeAcpPromptLayersPayload(
+  value: unknown,
+): AcpPromptLayersApiPayload {
+  const raw =
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  // 红线：`config.tail.includeFullPreset`（布尔值，缺省 false）由共享引擎
+  // 逐值保留，绝不在读取 / 保存归一化链路里被丢弃，供尾部提醒开关即时切换。
+  const config = normalizePromptLayersConfig(raw.config);
+  const fallbackCompiled = getCompiledStats(config);
+  const rawCompiled =
+    raw.compiled && typeof raw.compiled === 'object' && !Array.isArray(raw.compiled)
+      ? (raw.compiled as Record<string, unknown>)
+      : {};
+  const readBytes = (key: string, fallback: number): number => {
+    const numeric = Number(rawCompiled[key]);
+    return Number.isFinite(numeric) && numeric >= 0 ? Math.trunc(numeric) : fallback;
+  };
+  const maxBytes = readBytes('agentsMaxBytes', fallbackCompiled.agentsMaxBytes);
+  const payload: AcpPromptLayersApiPayload = {
+    config,
+    compiled: {
+      agentsBytes: readBytes('agentsBytes', fallbackCompiled.agentsBytes),
+      systemPromptBytes: readBytes('systemPromptBytes', fallbackCompiled.systemPromptBytes),
+      tailBytes: readBytes('tailBytes', fallbackCompiled.tailBytes),
+      agentsMaxBytes: maxBytes > 0 ? maxBytes : fallbackCompiled.agentsMaxBytes,
+    },
+    guardrailText: typeof raw.guardrailText === 'string' ? raw.guardrailText : '',
+    pendingManualTrigger: raw.pendingManualTrigger === true,
+    systemPromptNeedsSessionRefresh: raw.systemPromptNeedsSessionRefresh === true,
+    migratedFromLegacyKeepAlive: raw.migratedFromLegacyKeepAlive === true,
+  };
+  // ---- Wave 2：会话作用域可选字段（缺省 = 老服务端，绝不凭空补 false）----
+  if (raw.scope === 'chat' || raw.scope === 'global') payload.scope = raw.scope;
+  if (typeof raw.chatKey === 'string') payload.chatKey = raw.chatKey.trim();
+  if (typeof raw.hasOverride === 'boolean') payload.hasOverride = raw.hasOverride;
+  if (typeof raw.hasActiveSession === 'boolean') {
+    payload.hasActiveSession = raw.hasActiveSession;
+  }
+  if (typeof raw.activeChatKey === 'string') {
+    payload.activeChatKey = raw.activeChatKey.trim();
+  }
+  if (Array.isArray(raw.chatScopes)) {
+    payload.chatScopes = normalizeAcpPromptLayersChatScopes(raw.chatScopes);
+  }
+  return payload;
+}
+
+/** 从错误响应体里挑出可读文案（绝不把英文机器码直接怼给用户）。 */
+function readPromptLayersErrorMessage(
+  body: Record<string, unknown> | null,
+  fallback: string,
+): { message: string; code: string } {
+  const record = body ?? {};
+  const code = typeof record.error === 'string' ? record.error.trim() : '';
+  const rawMessage = typeof record.message === 'string' ? record.message.trim() : '';
+  if (code === PROMPT_LAYERS_AGENTS_TOO_LARGE) {
+    return {
+      code,
+      message:
+        rawMessage ||
+        'AGENTS.md 超出 24,000 B 上限，请精简后再保存',
+    };
+  }
+  return { code, message: rawMessage || fallback };
 }
 
 /** 把「请求期望值」（布尔 / 子集对象）统一收口为完整偏好基线。 */
@@ -5166,6 +5357,215 @@ export class BridgeClient {
     } catch (error) {
       return { ...next, error: formatBridgeRequestError(error) };
     }
+  }
+
+  /**
+   * 读取提示词编排配置（`GET /ui/acp/prompt-layers`）。
+   *
+   * 红线：
+   * - **纯按需单次请求**：只在首次切到「提示词编排」页签或人类点「重试」时调用，
+   *   绝不做任何后台轮询；
+   * - 失败一律抛 {@link PromptLayersRequestError}（含可读中文文案），由调用方
+   *   渲染「加载失败 + 重试」，绝不静默冒充「全部留空」；
+   * - 100% 兼容旧传参：纯字符串 `chatKey` 只拼 `?chatKey=...`；
+   *   对象形式才拼 `?scope=...&chatKey=...`（全局默认不传查询串）。
+   */
+  async fetchPromptLayers(
+    options?: string | PromptLayersFetchOptions,
+  ): Promise<AcpPromptLayersApiPayload> {
+    const normalized: PromptLayersFetchOptions =
+      typeof options === 'string'
+        ? { chatKey: options.trim() }
+        : options && typeof options === 'object'
+          ? { scope: options.scope, chatKey: options.chatKey }
+          : {};
+    const query = buildPromptLayersQuery(normalized);
+    try {
+      const response = await requestJson<Record<string, unknown>>(
+        '/ui/acp/prompt-layers' + query,
+        { method: 'GET' },
+        { acceptErrorBody: true, timeoutMs: PROMPT_LAYERS_FETCH_TIMEOUT_MS },
+      );
+      const record =
+        response && typeof response === 'object' && !Array.isArray(response)
+          ? (response as Record<string, unknown>)
+          : null;
+      if (record && record.ok === false) {
+        const { message } = readPromptLayersErrorMessage(
+          record,
+          '提示词编排读取失败，请稍后重试',
+        );
+        throw new PromptLayersRequestError(message);
+      }
+      return normalizeAcpPromptLayersPayload(record);
+    } catch (error) {
+      if (error instanceof PromptLayersRequestError) throw error;
+      throw new PromptLayersRequestError(formatBridgeRequestError(error));
+    }
+  }
+
+  /**
+   * 保存提示词编排配置（`PUT /ui/acp/prompt-layers`，请求体固定 `{ config }`）。
+   *
+   * 红线：
+   * - 请求体只带归一化后的配置（以及显式的会话作用域），绝不夹带任何
+   *   账号 / 凭据字段；
+   * - 服务端以 400 拒绝（如 `AGENTS_MD_TOO_LARGE`）时抛出可读中文错误，
+   *   由调用方回滚本地乐观更新并给出状态提示，绝不静默吞掉一次保存失败；
+   * - 100% 兼容旧传参：纯字符串 `chatKey` 仍**只拼查询串**、请求体保持
+   *   `{ config }` 不变（既有单测逐字节断言请求体）。
+   */
+  async savePromptLayers(
+    config: AcpPromptLayersConfig,
+    options?: string | PromptLayersSaveOptions,
+  ): Promise<AcpPromptLayersApiPayload> {
+    const normalizedConfig = normalizePromptLayersConfig(config);
+    let body: Record<string, unknown> = { config: normalizedConfig };
+    let query = '';
+    if (typeof options === 'string') {
+      // 旧调用形态：仅查询串带 chatKey，请求体绝不夹带作用域字段。
+      query = buildPromptLayersQuery({ chatKey: options });
+    } else if (options && typeof options === 'object') {
+      const chatKey =
+        typeof options.chatKey === 'string' ? options.chatKey.trim() : '';
+      if (options.scope === 'chat') {
+        body = { config: normalizedConfig, scope: 'chat', chatKey };
+        const chatLabel =
+          typeof options.chatLabel === 'string' ? options.chatLabel.trim() : '';
+        if (chatLabel) body.chatLabel = chatLabel;
+        query = buildPromptLayersQuery({ scope: 'chat', chatKey });
+      } else if (options.scope === 'global') {
+        body = { config: normalizedConfig, scope: 'global' };
+        query = buildPromptLayersQuery({ scope: 'global' });
+      } else {
+        query = buildPromptLayersQuery({ chatKey });
+      }
+    }
+    try {
+      const response = await requestJson<Record<string, unknown>>(
+        '/ui/acp/prompt-layers' + query,
+        { method: 'PUT', body: JSON.stringify(body) },
+        { acceptErrorBody: true, timeoutMs: PROMPT_LAYERS_SAVE_TIMEOUT_MS },
+      );
+      const record =
+        response && typeof response === 'object' && !Array.isArray(response)
+          ? (response as Record<string, unknown>)
+          : null;
+      if (!record) {
+        throw new PromptLayersRequestError(
+          '提示词保存失败，服务端返回了无法识别的响应',
+        );
+      }
+      const errorCode = typeof record.error === 'string' ? record.error.trim() : '';
+      if (record.ok === false || errorCode) {
+        const { message, code } = readPromptLayersErrorMessage(
+          record,
+          '提示词保存失败，请稍后重试',
+        );
+        throw new PromptLayersRequestError(message, code);
+      }
+      return normalizeAcpPromptLayersPayload(record);
+    } catch (error) {
+      if (error instanceof PromptLayersRequestError) throw error;
+      throw new PromptLayersRequestError(formatBridgeRequestError(error));
+    }
+  }
+
+  /**
+   * 开启 / 恢复单个酒馆对话的专属提示词定制
+   * （`POST /ui/acp/prompt-layers/chat-override`）。
+   *
+   * 红线：
+   * - 复用 `requestJson` + `acceptErrorBody`，写请求自动透传酒馆 CSRF 头；
+   * - 服务端明确拒绝（`ok: false` / `error` 码）时抛可读中文
+   *   {@link PromptLayersRequestError}，由调用方就地提示并保持原状态，
+   *   绝不让界面与后端分叉；
+   * - 成功返回归一化后的完整载荷（含最新 `chatScopes` / `hasOverride`）。
+   */
+  async updatePromptLayersChatOverride(
+    request: AcpPromptLayersChatOverrideRequest,
+  ): Promise<AcpPromptLayersApiPayload> {
+    const chatKey =
+      request && typeof request.chatKey === 'string' ? request.chatKey.trim() : '';
+    const action =
+      request?.action === 'reset'
+        ? 'reset'
+        : request?.action === 'enable'
+          ? 'enable'
+          : null;
+    if (!chatKey) {
+      throw new PromptLayersRequestError('对话定制失败，缺少目标对话');
+    }
+    if (!action) {
+      throw new PromptLayersRequestError(
+        '对话定制失败，action 只支持 enable / reset',
+      );
+    }
+    const body: AcpPromptLayersChatOverrideRequest = { action, chatKey };
+    const chatLabel =
+      request && typeof request.label === 'string' ? request.label.trim() : '';
+    if (chatLabel) body.label = chatLabel;
+    if (action === 'enable') {
+      body.copyFrom = request?.copyFrom === 'empty' ? 'empty' : 'global';
+    }
+    try {
+      const response = await requestJson<Record<string, unknown>>(
+        '/ui/acp/prompt-layers/chat-override',
+        { method: 'POST', body: JSON.stringify(body) },
+        { acceptErrorBody: true, timeoutMs: PROMPT_LAYERS_SAVE_TIMEOUT_MS },
+      );
+      const record =
+        response && typeof response === 'object' && !Array.isArray(response)
+          ? (response as Record<string, unknown>)
+          : null;
+      if (!record) {
+        throw new PromptLayersRequestError(
+          '对话定制失败，服务端返回了无法识别的响应',
+        );
+      }
+      const errorCode = typeof record.error === 'string' ? record.error.trim() : '';
+      if (record.ok === false || errorCode) {
+        const { message, code } = readPromptLayersErrorMessage(
+          record,
+          '对话定制失败，请稍后重试',
+        );
+        throw new PromptLayersRequestError(message, code);
+      }
+      return normalizeAcpPromptLayersPayload(record);
+    } catch (error) {
+      if (error instanceof PromptLayersRequestError) throw error;
+      throw new PromptLayersRequestError(formatBridgeRequestError(error));
+    }
+  }
+
+  /**
+   * 尾部提醒「⚡ 下轮触发」：复用既有 `POST /ui/acp/keepalive-now` 触发链路。
+   *
+   * 支持预约与取消（传 `{ cancel: true }`）；成功只回报
+   * `pendingManualTrigger`，本地预约态仍由服务端回执唯一决定，绝不自造预约。
+   */
+  async triggerPromptLayersTail(
+    options: { cancel?: boolean; chatKey?: string } = {},
+  ): Promise<{
+    ok: boolean;
+    pendingManualTrigger?: boolean;
+    error?: string;
+  }> {
+    const payload: AcpKeepAliveNowRequest = {};
+    if (options.cancel === true) payload.cancel = true;
+    if (typeof options.chatKey === 'string' && options.chatKey.trim()) {
+      payload.chatKey = options.chatKey.trim();
+    }
+    const response = await this.triggerAcpKeepAliveNow(payload);
+    if (response.ok !== true) {
+      return {
+        ok: false,
+        ...(typeof response.error === 'string' && response.error.trim()
+          ? { error: response.error.trim() }
+          : {}),
+      };
+    }
+    return { ok: true, pendingManualTrigger: response.pending === true };
   }
 
   /**

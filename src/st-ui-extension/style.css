@@ -2576,8 +2576,8 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   pointer-events: auto;
   padding: 18px 20px 20px;
   border-radius: 16px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: #14171c;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #191d24;
   box-shadow:
     0 22px 60px rgba(0, 0, 0, 0.72),
     0 0 0 1px rgba(0, 0, 0, 0.55);
@@ -2589,6 +2589,22 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 
 #agy-console-modal.agy-hidden {
   display: none;
+}
+
+/*
+ * 全弹窗原生表单控件重置（对齐修复 #5）。
+ *
+ * SillyTavern 宿主全局给 select / input / textarea / button 注入
+ * `margin-bottom: 5px`，会把同一行的控件顶得参差不齐。这里在
+ * #agy-console-modal 作用域内一律清零；极少数确需外边距的控件，
+ * 由各自更高优先级的类选择器显式声明。
+ */
+#agy-console-modal button,
+#agy-console-modal input,
+#agy-console-modal select,
+#agy-console-modal textarea {
+  margin: 0;
+  box-sizing: border-box;
 }
 
 /* ---------------- 边缘收起标签（与提示词查看器同源手感） ---------------- */
@@ -2624,11 +2640,11 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   pointer-events: auto;
   writing-mode: vertical-rl;
   text-orientation: upright;
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.11);
   border-right: none;
   border-radius: 10px 0 0 10px;
-  background: rgba(20, 23, 28, 0.94);
-  background-color: rgba(20, 23, 28, 0.94);
+  background: rgba(25, 29, 36, 0.94);
+  background-color: rgba(25, 29, 36, 0.94);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   box-shadow: -6px 6px 24px rgba(0, 0, 0, 0.52);
@@ -2733,9 +2749,9 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   height: 28px;
   padding: 0;
   border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: #1f242d;
-  color: #9ca3af;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #12161d;
+  color: #8b949e;
   font: inherit;
   font-size: 16px;
   line-height: 1;
@@ -2748,65 +2764,72 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 }
 
 #agy-console-modal .agy-console-icon-btn:hover {
-  border-color: rgba(255, 255, 255, 0.22);
-  background: #282f3a;
-  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.2);
+  background: #1f242d;
+  color: #f3f4f6;
 }
 
 #agy-console-modal .agy-console-dock-btn {
-  color: #c7d2fe;
+  color: #8b949e;
 }
 
 #agy-console-modal .agy-console-dock-btn:hover {
-  border-color: rgba(129, 140, 248, 0.55);
-  background: rgba(129, 140, 248, 0.18);
-  color: #e0e7ff;
+  border-color: rgba(59, 130, 246, 0.55);
+  background: rgba(59, 130, 246, 0.16);
+  color: #93c5fd;
 }
 
-/* 4 个 Tab 恒稳排一行：minmax(0, 1fr) 允许每列按内容等比压缩，绝不撑破弹窗。 */
+/* 清爽底部亮蓝下划线 Tab 栏：去掉旧版黑底灰块，5 个页签轻盈排一行。 */
 #agy-console-modal .agy-console-tabs {
   flex: 0 0 auto;
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  display: flex;
+  align-items: stretch;
   gap: 4px;
-  padding: 3px;
+  padding: 0;
   margin-bottom: 14px;
-  border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: #0f1216;
+  border: 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 0;
+  background: transparent;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
 }
 
 #agy-console-modal .agy-console-tab {
   appearance: none;
+  flex: 0 0 auto;
   min-width: 0;
-  min-height: 34px;
-  padding: 6px 8px;
+  min-height: 32px;
+  padding: 6px 10px 8px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   text-align: center;
-  border: 1px solid transparent;
-  border-radius: 7px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
   background: transparent;
-  color: #9ca3af;
+  color: #8b949e;
   font: inherit;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   transition:
-    background 0.14s ease,
-    color 0.14s ease;
+    color 0.14s ease,
+    border-color 0.14s ease;
 }
 
 #agy-console-modal .agy-console-tab:hover {
-  color: #e5e7eb;
+  color: #f3f4f6;
 }
 
 #agy-console-modal .agy-console-tab.is-active {
-  background: #252b35;
-  color: #ffffff;
+  background: transparent;
+  color: #3b82f6;
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  border-bottom: 2px solid #3b82f6;
+  box-shadow: none;
 }
 
 #agy-console-modal .agy-console-body {
@@ -2826,8 +2849,8 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   box-sizing: border-box;
   padding: 14px 16px;
   border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: #191d24;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #12161d;
   min-width: 0;
 }
 
@@ -2867,8 +2890,9 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 /* 「刷新额度」轻巧按钮：标题行内恒保持紧凑，绝不吃掉标题空间。 */
 #agy-console-modal .agy-console-quota-refresh {
   flex: 0 0 auto;
-  min-height: 30px;
-  padding: 3px 12px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 12px;
   font-size: 11.5px;
   white-space: nowrap;
 }
@@ -2880,8 +2904,9 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 /* #5：控制中心账号区的「刷新额度」：与「重连 ACP」同排但保持紧凑不换行。 */
 #agy-console-modal .agy-console-account-quota-refresh {
   flex: 0 1 auto;
-  min-height: 30px;
-  padding: 3px 12px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 12px;
   font-size: 11.5px;
   white-space: nowrap;
 }
@@ -2899,6 +2924,11 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   flex-direction: column;
   gap: 11px;
   min-width: 0;
+}
+
+/* 卡片正文里的裸按钮保持自然宽度，绝不铺满整列（全局 align-self 已移除）。 */
+#agy-console-modal .agy-console-card-body > .agy-console-btn {
+  align-self: flex-start;
 }
 
 #agy-console-modal .agy-console-card-actions {
@@ -2930,13 +2960,18 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 
 #agy-console-modal .agy-console-btn {
   appearance: none;
-  align-self: flex-start;
-  min-height: 34px;
-  padding: 6px 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  box-sizing: border-box;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 12px;
   border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: #222730;
-  color: #e5e7eb;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #191d24;
+  color: #f3f4f6;
   font: inherit;
   font-size: 12px;
   font-weight: 500;
@@ -2944,12 +2979,13 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   transition:
     background 0.14s ease,
     border-color 0.14s ease,
-    color 0.14s ease;
+    color 0.14s ease,
+    opacity 0.14s ease;
 }
 
 #agy-console-modal .agy-console-btn:hover:not(:disabled) {
-  border-color: rgba(255, 255, 255, 0.22);
-  background: #2b323e;
+  border-color: rgba(255, 255, 255, 0.18);
+  background: #1f242d;
   color: #ffffff;
 }
 
@@ -2959,34 +2995,51 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 }
 
 #agy-console-modal .agy-console-btn.is-primary {
-  border-color: rgba(34, 197, 94, 0.55);
-  background: rgba(34, 197, 94, 0.16);
-  color: #86efac;
+  border-color: #3b82f6;
+  background: #3b82f6;
+  color: #ffffff;
+  font-weight: 600;
 }
 
-/* 原地二次点击确认的武装态（替代原生确认框）。 */
+#agy-console-modal .agy-console-btn.is-primary:hover:not(:disabled) {
+  border-color: #60a5fa;
+  background: #3b82f6;
+  color: #ffffff;
+  opacity: 0.9;
+}
+
+/* 原地二次点击确认的武装态（替代原生确认框）：珊瑚红危险语义。 */
 #agy-console-modal .agy-console-btn[data-armed='true'],
 #agy-console-modal .agy-console-switch-mode.is-armed {
-  border-color: rgba(249, 115, 22, 0.72);
-  background: rgba(249, 115, 22, 0.16);
-  color: #fdba74;
+  border-color: #f87171;
+  background: rgba(248, 113, 113, 0.14);
+  color: #f87171;
   font-weight: 600;
 }
 
 #agy-console-modal .agy-console-pill-group {
   display: inline-flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 2px;
+  box-sizing: border-box;
+  min-height: 32px;
+  height: 32px;
   padding: 2px;
   border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: #0f1216;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #12161d;
 }
 
 #agy-console-modal .agy-console-pill {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
   min-height: 26px;
-  padding: 2px 10px;
+  padding: 0 10px;
+  margin: 0;
   border-radius: 6px;
   border: 0;
   background: transparent;
@@ -3001,11 +3054,11 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 }
 
 #agy-console-modal .agy-console-pill:hover {
-  color: #e5e7eb;
+  color: #f3f4f6;
 }
 
 #agy-console-modal .agy-console-pill.is-active {
-  background: #252b35;
+  background: #3b82f6;
   color: #ffffff;
   font-weight: 600;
 }
@@ -3089,7 +3142,7 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 }
 
 #agy-console-modal .agy-console-tone-orange {
-  background: #fb923c;
+  background: #f59e0b;
 }
 
 #agy-console-modal .agy-console-tone-red {
@@ -3097,7 +3150,7 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 }
 
 #agy-console-modal .agy-console-tone-blue {
-  background: #4f86f7;
+  background: #3b82f6;
 }
 
 /* ---------------- Token 用量主卡（与悬浮卡片完全同源） ---------------- */
@@ -3304,8 +3357,8 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   gap: 8px;
   padding: 9px 12px;
   border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: #191d24;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #12161d;
   box-sizing: border-box;
 }
 
@@ -3324,11 +3377,14 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   flex: 0 1 200px;
   min-width: 0;
   max-width: 100%;
-  height: 28px;
-  padding: 0 26px 0 10px;
+  margin: 0;
+  box-sizing: border-box;
+  height: 32px;
+  line-height: 30px;
+  padding: 0 28px 0 10px;
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.11);
-  background-color: #0f1216;
+  background-color: #191d24;
   background-image:
     linear-gradient(45deg, transparent 50%, #9ca3af 50%),
     linear-gradient(135deg, #9ca3af 50%, transparent 50%);
@@ -3382,8 +3438,8 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   -webkit-overflow-scrolling: touch;
   padding: 6px 10px;
   border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: #191d24;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #12161d;
   box-sizing: border-box;
 }
 
@@ -3821,11 +3877,12 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   color: #e5e7eb;
 }
 
-/* 轻巧按钮：触控高度恒 >= 34px，绝不被挤压到不可点。 */
+/* 轻巧按钮：统一收敛为标准 32px 高度，与同行按钮/输入框保持平齐。 */
 #agy-console-modal .agy-console-btn.is-tiny {
   flex: 0 0 auto;
-  min-height: 34px;
-  padding: 4px 10px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
   font-size: 11.5px;
   white-space: nowrap;
 }
@@ -3896,17 +3953,19 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
     flex: 1 1 auto;
   }
 
-  /* 额度卡片标题行：刷新额度按钮在 390px 窄屏下仍完整可点。 */
+  /* 额度卡片标题行：刷新额度按钮在 390px 窄屏下仍完整可点且与胶囊同高。 */
   #agy-console-modal .agy-console-quota-refresh {
-    min-height: 28px;
-    padding: 3px 10px;
+    height: 32px;
+    min-height: 32px;
+    padding: 0 12px;
   }
 
   /* #5：账号区「刷新额度」与「重连 ACP」在窄屏并排等分，绝不撑爆卡片。 */
   #agy-console-modal .agy-console-account-quota-refresh {
     flex: 1 1 auto;
-    min-height: 28px;
-    padding: 3px 10px;
+    height: 32px;
+    min-height: 32px;
+    padding: 0 12px;
   }
 }
 
@@ -4062,11 +4121,11 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   pointer-events: auto;
   writing-mode: vertical-rl;
   text-orientation: upright;
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.11);
   border-right: none;
   border-radius: 10px 0 0 10px;
-  background: rgba(20, 23, 28, 0.94);
-  background-color: rgba(20, 23, 28, 0.94);
+  background: rgba(25, 29, 36, 0.94);
+  background-color: rgba(25, 29, 36, 0.94);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   box-shadow: -6px 6px 24px rgba(0, 0, 0, 0.52);
@@ -4940,12 +4999,12 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   display: inline-flex;
   align-items: center;
   box-sizing: border-box;
-  width: 38px;
-  height: 21px;
+  width: 30px;
+  height: 17px;
   padding: 2px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: #222730;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #2b323e;
   transition:
     background 0.16s ease,
     border-color 0.16s ease;
@@ -4953,23 +5012,23 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 
 #agy-console-modal .agy-console-switch-knob {
   display: block;
-  width: 15px;
-  height: 15px;
+  width: 13px;
+  height: 13px;
   border-radius: 50%;
-  background: #9ca3af;
+  background: #8b949e;
   transition:
     transform 0.16s ease,
     background 0.16s ease;
 }
 
 #agy-console-modal .agy-console-switch-input:checked + .agy-console-switch-track {
-  border-color: rgba(129, 140, 248, 0.7);
-  background: rgba(129, 140, 248, 0.35);
+  border-color: #3b82f6;
+  background: #3b82f6;
 }
 
 #agy-console-modal .agy-console-switch-input:checked + .agy-console-switch-track .agy-console-switch-knob {
-  transform: translateX(17px);
-  background: #c7d2fe;
+  transform: translateX(13px);
+  background: #ffffff;
 }
 
 #agy-console-modal .agy-console-switch-input:focus-visible + .agy-console-switch-track {
@@ -4994,13 +5053,14 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px 8px;
   min-width: 0;
-  padding: 4px 9px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: #222730;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #191d24;
   box-sizing: border-box;
 }
 
@@ -5033,6 +5093,12 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   text-overflow: ellipsis;
 }
 
+/* Debug 拨杆高度跟随 32px 外框，绝不把胶囊撑高。 */
+#agy-console-modal .agy-console-log-debug-toggle .agy-console-switch {
+  min-height: 0;
+  height: 100%;
+}
+
 /* 原生 checkbox 外观统一收口成紧凑拨杆：标签整体可点，触控面积 >= 30px。 */
 #agy-console-modal .agy-console-switch {
   flex: 0 0 auto;
@@ -5048,8 +5114,8 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 #agy-console-modal .agy-console-switch-input {
   position: absolute;
   inset-inline-start: 0;
-  width: 34px;
-  height: 18px;
+  width: 30px;
+  height: 17px;
   margin: 0;
   opacity: 0;
   cursor: pointer;
@@ -5058,11 +5124,11 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 #agy-console-modal .agy-console-switch-track {
   position: relative;
   flex: 0 0 auto;
-  width: 34px;
-  height: 18px;
+  width: 30px;
+  height: 17px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: #2b313b;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #2b323e;
   box-sizing: border-box;
   transition: background-color 0.15s ease, border-color 0.15s ease;
 }
@@ -5070,23 +5136,23 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 #agy-console-modal .agy-console-switch-track::after {
   content: '';
   position: absolute;
-  top: 2px;
-  inset-inline-start: 2px;
-  width: 12px;
-  height: 12px;
+  top: 1px;
+  inset-inline-start: 1px;
+  width: 13px;
+  height: 13px;
   border-radius: 50%;
-  background: #94a3b8;
+  background: #8b949e;
   transition: transform 0.15s ease, background-color 0.15s ease;
 }
 
 #agy-console-modal .agy-console-switch-input:checked + .agy-console-switch-track {
-  border-color: rgba(96, 165, 250, 0.65);
-  background: rgba(96, 165, 250, 0.32);
+  border-color: #3b82f6;
+  background: #3b82f6;
 }
 
 #agy-console-modal .agy-console-switch-input:checked + .agy-console-switch-track::after {
-  background: #bfdbfe;
-  transform: translateX(16px);
+  background: #ffffff;
+  transform: translateX(13px);
 }
 
 #agy-console-modal .agy-console-switch-input:focus-visible + .agy-console-switch-track {
@@ -5108,8 +5174,8 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   gap: 8px;
   padding: 9px 12px;
   border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: #191d24;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #12161d;
   box-sizing: border-box;
 }
 
@@ -5129,8 +5195,10 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 
 #agy-console-modal .agy-console-log-actions .agy-console-btn {
   flex: 0 0 auto;
-  min-height: 30px;
-  padding: 3px 12px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 12px;
+  align-self: center;
   font-size: 11.5px;
   white-space: nowrap;
 }
@@ -5371,12 +5439,12 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 /* 窄屏（<= 640px）：筛选组与操作按钮各占一行，四个 Tab 依旧稳定排一行。 */
 @media (max-width: 640px) {
   #agy-console-modal .agy-console-tabs {
-    gap: 3px;
-    padding: 2px;
+    gap: 2px;
+    padding: 0;
   }
 
   #agy-console-modal .agy-console-tab {
-    padding: 2px 4px;
+    padding: 6px 6px 8px;
     font-size: 11.5px;
     letter-spacing: -0.01em;
   }
@@ -5390,6 +5458,8 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   #agy-console-modal .agy-console-log-debug-toggle {
     flex: 1 1 100%;
     gap: 4px 6px;
+    height: auto;
+    min-height: 32px;
     padding: 3px 8px;
   }
 
@@ -5421,7 +5491,7 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 /* 极窄屏（<= 420px）：进一步压缩字号，四枚 Tab 文字依旧不换行、不挤爆。 */
 @media (max-width: 420px) {
   #agy-console-modal .agy-console-tab {
-    padding: 2px 2px;
+    padding: 6px 4px 8px;
     font-size: 11px;
   }
 
@@ -5462,8 +5532,8 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   padding: 2px;
   margin-bottom: 10px;
   border-radius: 9px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: #0f1216;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #12161d;
   min-width: 0;
 }
 
@@ -5491,11 +5561,11 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 }
 
 #agy-console-modal .agy-console-segment:hover:not(:disabled) {
-  color: #e5e7eb;
+  color: #f3f4f6;
 }
 
 #agy-console-modal .agy-console-segment.is-active {
-  background: #252b35;
+  background: #3b82f6;
   color: #ffffff;
   font-weight: 600;
 }
@@ -5874,8 +5944,8 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   gap: 8px;
   padding: 10px 11px;
   border-radius: 10px;
-  border: 1px solid rgba(148, 163, 184, 0.24);
-  background: rgba(15, 23, 42, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #191d24;
 }
 
 #agy-console-modal .agy-console-lan-fields {
@@ -5887,10 +5957,11 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 #agy-console-modal .agy-console-lan-input {
   width: 100%;
   box-sizing: border-box;
-  padding: 6px 9px;
+  height: 32px;
+  padding: 0 10px;
   border-radius: 8px;
-  border: 1px solid rgba(148, 163, 184, 0.3);
-  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #0d1015;
   color: inherit;
   font-size: 12px;
 }
@@ -5913,10 +5984,1312 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 5px 8px;
+  padding: 6px 10px;
   border-radius: 8px;
-  border: 1px solid rgba(148, 163, 184, 0.2);
-  background: rgba(15, 23, 42, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: #12161d;
   font-size: 11.5px;
   word-break: break-all;
+}
+
+/* ------------------------------------------------------------------ *
+ * 第 5 页签「提示词编排」：现代深色亮蓝（全部作用域收敛在 #agy-console-modal）
+ *
+ * 设计 Token：面 #191d24 / 内嵌 #12161d / 深层 #0d1015；
+ * 主强调亮蓝 #3b82f6、成功翡翠绿 #4ade80、警告琥珀黄 #f59e0b、危险珊瑚红 #f87171。
+ * 红线：全量原生 CSS，绝无任何 Tailwind 工具类名。
+ * ------------------------------------------------------------------ */
+
+#agy-console-modal .agy-console-prompts {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompts-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompts-state {
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* ---------------- 会话切换下拉框 + 会话作用域状态条 ---------------- */
+
+#agy-console-modal .agy-console-prompt-topbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-topbar-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-topbar-state {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* 基础下拉框：32px 与分段胶囊完全平齐，纯原生箭头（零额外资源）。 */
+#agy-console-modal .agy-console-select {
+  box-sizing: border-box;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 26px 0 10px;
+  margin: 0;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background-color: #12161d;
+  color: #e5e7eb;
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1.2;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  background-image:
+    linear-gradient(45deg, transparent 50%, #8b949e 50%),
+    linear-gradient(135deg, #8b949e 50%, transparent 50%);
+  background-position:
+    calc(100% - 14px) 13px,
+    calc(100% - 9px) 13px;
+  background-size:
+    5px 5px,
+    5px 5px;
+  background-repeat: no-repeat;
+  transition:
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+#agy-console-modal .agy-console-select:hover {
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+#agy-console-modal .agy-console-select:focus {
+  outline: none;
+  border-color: #3b82f6;
+}
+
+/* 会话切换：长对话名一律省略号收口，绝不撑破控制台工具条布局。 */
+#agy-console-modal .agy-console-prompt-scope-select {
+  flex: 0 1 auto;
+  min-width: 150px;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#agy-console-modal .agy-console-prompt-scope-bar {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(59, 130, 246, 0.42);
+  background: rgba(59, 130, 246, 0.08);
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-scope-bar.is-follow {
+  border-color: rgba(59, 130, 246, 0.42);
+  background: rgba(59, 130, 246, 0.08);
+}
+
+#agy-console-modal .agy-console-prompt-scope-bar.is-custom {
+  border-color: rgba(74, 222, 128, 0.42);
+  background: rgba(74, 222, 128, 0.08);
+}
+
+#agy-console-modal .agy-console-prompt-scope-bar-text {
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-scope-bar-title {
+  color: #f3f4f6;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+#agy-console-modal .agy-console-prompt-scope-bar-desc {
+  margin-top: 2px;
+  color: #8b949e;
+  font-size: 11px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+#agy-console-modal .agy-console-prompt-scope-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+/* 状态条动作按钮：26px 紧凑高度，与卡片内按钮同档（3 档规范：32 / 26 / 24）。 */
+#agy-console-modal .agy-console-prompt-scope-bar-actions .agy-console-btn {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+}
+
+#agy-console-modal .agy-console-prompt-scope-reset.is-armed {
+  border-color: #f87171;
+  background: rgba(248, 113, 113, 0.14);
+  color: #f87171;
+  font-weight: 600;
+}
+
+#agy-console-modal .agy-console-prompt-scope-reset[data-armed='true'] {
+  border-color: #f87171;
+  background: rgba(248, 113, 113, 0.14);
+  color: #f87171;
+  font-weight: 600;
+}
+
+/* 跟随全局默认：三区轻降视觉权重，明确提示「这里只是只读预览」。 */
+#agy-console-modal .agy-console-prompt-sections.is-readonly {
+  opacity: 0.94;
+}
+
+#agy-console-modal .agy-console-prompt-sections.is-readonly .agy-console-prompt-item,
+#agy-console-modal .agy-console-prompt-sections.is-readonly .agy-console-prompt-ref-card {
+  opacity: 0.72;
+}
+
+#agy-console-modal .agy-console-prompt-sections.is-readonly .agy-console-prompt-add,
+#agy-console-modal .agy-console-prompt-sections.is-readonly .agy-console-prompt-mini,
+#agy-console-modal .agy-console-prompt-sections.is-readonly .agy-console-prompt-ref,
+#agy-console-modal .agy-console-prompt-sections.is-readonly .agy-console-prompt-toggle,
+#agy-console-modal .agy-console-prompt-sections.is-readonly .agy-console-prompt-ref-style,
+#agy-console-modal .agy-console-prompt-sections.is-readonly .agy-console-prompt-ref-remove,
+#agy-console-modal .agy-console-prompt-sections.is-readonly .agy-console-prompt-jump,
+#agy-console-modal .agy-console-prompt-sections.is-readonly .agy-console-prompt-discard {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+#agy-console-modal .agy-console-prompts-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  background: rgba(248, 113, 113, 0.08);
+}
+
+#agy-console-modal .agy-console-prompts-blocks {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+/* ---------------- 三区标题区 ---------------- */
+
+#agy-console-modal .agy-console-prompt-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #12161d;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-head-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-section-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: #ffffff;
+  white-space: nowrap;
+}
+
+#agy-console-modal .agy-console-prompt-badge {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #191d24;
+  color: #8b949e;
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+#agy-console-modal .agy-console-prompt-meter {
+  display: block;
+  width: 64px;
+  height: 4px;
+  border-radius: 999px;
+  background: #0d1015;
+  overflow: hidden;
+}
+
+#agy-console-modal .agy-console-prompt-meter-fill {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: 999px;
+  background: #3b82f6;
+  transition: width 0.2s ease;
+}
+
+#agy-console-modal .agy-console-prompt-meter-fill.is-warn {
+  background: #f59e0b;
+}
+
+#agy-console-modal .agy-console-prompt-meter-fill.is-over {
+  background: #f87171;
+}
+
+#agy-console-modal .agy-console-prompt-bytes {
+  color: #8b949e;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+#agy-console-modal .agy-console-prompt-bytes.is-over {
+  color: #f87171;
+  font-weight: 600;
+}
+
+#agy-console-modal .agy-console-prompt-add {
+  flex: 0 0 auto;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  border-radius: 6px;
+}
+
+#agy-console-modal .agy-console-prompt-refresh-session {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid #f59e0b;
+  background: transparent;
+  color: #f59e0b;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+#agy-console-modal .agy-console-prompt-refresh-session:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.12);
+  color: #fbbf24;
+}
+
+#agy-console-modal .agy-console-prompt-refresh-session:disabled {
+  opacity: 0.55;
+  cursor: progress;
+}
+
+/* ---------------- 无边框「ⓘ」图标（无外框 / 无底色 / 无元提示语） ---------------- */
+
+#agy-console-modal .agy-console-info-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: #8b949e;
+  opacity: 0.72;
+  cursor: pointer;
+  transition:
+    color 0.14s ease,
+    opacity 0.14s ease;
+}
+
+#agy-console-modal .agy-console-info-btn:hover,
+#agy-console-modal .agy-console-info-btn.is-open {
+  color: #f3f4f6;
+  opacity: 1;
+}
+
+#agy-console-modal .agy-console-info-btn.is-pinned {
+  color: #3b82f6;
+  opacity: 1;
+}
+
+#agy-console-modal .agy-console-info-btn svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+
+#agy-console-modal .agy-console-prompt-popover {
+  position: fixed;
+  z-index: 2147483002;
+  box-sizing: border-box;
+  width: 264px;
+  max-width: calc(100vw - 24px);
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #191d24;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.55);
+  color: #8b949e;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+#agy-console-modal .agy-console-prompt-popover.agy-hidden {
+  display: none;
+}
+
+#agy-console-modal .agy-console-prompt-popover-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+#agy-console-modal .agy-console-prompt-popover-line {
+  overflow-wrap: anywhere;
+}
+
+/* ---------------- 未识别内容提示条（琥珀黄描边） ---------------- */
+
+#agy-console-modal .agy-console-prompt-warnbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid #f59e0b;
+  background: #191d24;
+}
+
+#agy-console-modal .agy-console-prompt-warn-text {
+  min-width: 0;
+  color: #f59e0b;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+#agy-console-modal .agy-console-prompt-warn-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+#agy-console-modal .agy-console-prompt-jump,
+#agy-console-modal .agy-console-prompt-discard {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid #f59e0b;
+  background: transparent;
+  color: #f59e0b;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background 0.14s ease,
+    color 0.14s ease,
+    border-color 0.14s ease;
+}
+
+#agy-console-modal .agy-console-prompt-jump:hover {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+}
+
+#agy-console-modal .agy-console-prompt-discard {
+  border-color: rgba(255, 255, 255, 0.11);
+  color: #8b949e;
+}
+
+#agy-console-modal .agy-console-prompt-discard:hover {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.6);
+}
+
+#agy-console-modal .agy-console-prompt-discard[data-armed='true'],
+#agy-console-modal .agy-console-prompt-discard.is-armed {
+  border-color: #f87171;
+  background: rgba(248, 113, 113, 0.14);
+  color: #f87171;
+  font-weight: 600;
+}
+
+/* ---------------- 条目卡片 ---------------- */
+
+#agy-console-modal .agy-console-prompt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: #191d24;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-item.is-disabled {
+  opacity: 0.55;
+}
+
+#agy-console-modal .agy-console-prompt-toggle {
+  appearance: none;
+  position: relative;
+  flex: 0 0 auto;
+  width: 30px;
+  height: 17px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #2b323e;
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease;
+}
+
+#agy-console-modal .agy-console-prompt-toggle.is-on {
+  border-color: #3b82f6;
+  background: #3b82f6;
+}
+
+#agy-console-modal .agy-console-prompt-toggle-knob {
+  position: absolute;
+  top: 1px;
+  inset-inline-start: 1px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #8b949e;
+  transition:
+    transform 0.15s ease,
+    background 0.15s ease;
+}
+
+#agy-console-modal .agy-console-prompt-toggle.is-on .agy-console-prompt-toggle-knob {
+  background: #ffffff;
+  transform: translateX(13px);
+}
+
+#agy-console-modal .agy-console-prompt-item-main {
+  flex: 1 1 180px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+#agy-console-modal .agy-console-prompt-item-titles {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-item-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #f3f4f6;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+#agy-console-modal .agy-console-prompt-item-bytes {
+  flex: 0 0 auto;
+  color: #8b949e;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+#agy-console-modal .agy-console-prompt-item-preview {
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #8b949e;
+  font-size: 11px;
+}
+
+#agy-console-modal .agy-console-prompt-item-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+#agy-console-modal .agy-console-prompt-ref,
+#agy-console-modal .agy-console-prompt-mini {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #191d24;
+  color: #8b949e;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    color 0.14s ease,
+    border-color 0.14s ease,
+    background 0.14s ease;
+}
+
+#agy-console-modal .agy-console-prompt-mini:disabled {
+  opacity: 0.32;
+  cursor: not-allowed;
+}
+
+#agy-console-modal .agy-console-prompt-ref:hover,
+#agy-console-modal .agy-console-prompt-mini:hover:not(:disabled) {
+  color: #f3f4f6;
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+#agy-console-modal .agy-console-prompt-ref.is-on {
+  border-color: #4ade80;
+  background: rgba(74, 222, 128, 0.12);
+  color: #4ade80;
+  font-weight: 500;
+}
+
+#agy-console-modal .agy-console-prompt-danger,
+#agy-console-modal .agy-console-prompt-mini.agy-console-prompt-danger {
+  color: #f87171;
+}
+
+#agy-console-modal .agy-console-prompt-danger:hover:not(:disabled) {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.6);
+  background: rgba(248, 113, 113, 0.12);
+}
+
+#agy-console-modal .agy-console-prompt-empty {
+  padding: 10px 2px;
+  border-radius: 8px;
+  border: 1px dashed rgba(255, 255, 255, 0.08);
+  color: #8b949e;
+  font-size: 11.5px;
+  text-align: center;
+}
+
+/* ---------------- 尾部：触发条 + 两个子块 ---------------- */
+
+#agy-console-modal .agy-console-prompt-tail-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* 模式胶囊组 + 间隔输入组共居一侧，与「⚡ 下轮触发」分居两端并保持 32px 平齐。 */
+#agy-console-modal .agy-console-prompt-tail-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-tail-modes {
+  flex: 0 1 auto;
+}
+
+#agy-console-modal .agy-console-prompt-interval {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #8b949e;
+  font-size: 11px;
+}
+
+#agy-console-modal .agy-console-prompt-interval-input {
+  width: 50px;
+  height: 32px;
+  padding: 0 6px;
+  margin: 0;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #191d24;
+  color: #f3f4f6;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  text-align: center;
+  box-sizing: border-box;
+}
+
+#agy-console-modal .agy-console-prompt-interval-input:focus {
+  outline: none;
+  border-color: #3b82f6;
+}
+
+#agy-console-modal .agy-console-prompt-trigger {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 12px;
+  margin: 0;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #191d24;
+  color: #f3f4f6;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  box-sizing: border-box;
+  transition:
+    border-color 0.14s ease,
+    color 0.14s ease,
+    background 0.14s ease;
+}
+
+#agy-console-modal .agy-console-prompt-trigger:hover:not(:disabled) {
+  border-color: #3b82f6;
+  color: #93c5fd;
+}
+
+#agy-console-modal .agy-console-prompt-trigger.is-pending {
+  border-color: #4ade80;
+  background: rgba(74, 222, 128, 0.12);
+  color: #4ade80;
+}
+
+#agy-console-modal .agy-console-prompt-trigger:disabled {
+  opacity: 0.55;
+  cursor: progress;
+}
+
+/* 尾部提醒触发条同列的「同时重灌酒馆完整预设」轻巧开关行。 */
+#agy-console-modal .agy-console-prompt-full-preset {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: #191d24;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-full-preset-text {
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-full-preset-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: #f3f4f6;
+}
+
+#agy-console-modal .agy-console-prompt-full-preset-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: #8b949e;
+  line-height: 1.55;
+}
+
+#agy-console-modal .agy-console-prompt-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-subhead {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #8b949e;
+  font-size: 11px;
+}
+
+#agy-console-modal .agy-console-prompt-subtitle {
+  font-weight: 500;
+}
+
+#agy-console-modal .agy-console-prompt-subcount {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+}
+
+#agy-console-modal .agy-console-prompt-sub-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-ref-card {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: #191d24;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-ref-card.is-disabled {
+  opacity: 0.5;
+}
+
+#agy-console-modal .agy-console-prompt-ref-tag {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #12161d;
+  color: #8b949e;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+}
+
+#agy-console-modal .agy-console-prompt-ref-name {
+  flex: 0 0 auto;
+  color: #f3f4f6;
+  font-size: 11.5px;
+  font-weight: 500;
+  max-width: 46%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#agy-console-modal .agy-console-prompt-ref-snippet {
+  flex: 1 1 120px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #8b949e;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+}
+
+#agy-console-modal .agy-console-prompt-ref-off {
+  flex: 0 0 auto;
+  color: #f59e0b;
+  font-size: 10.5px;
+}
+
+#agy-console-modal .agy-console-prompt-ref-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+}
+
+#agy-console-modal .agy-console-prompt-ref-style,
+#agy-console-modal .agy-console-prompt-ref-remove {
+  appearance: none;
+  min-height: 22px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #12161d;
+  color: #e5e7eb;
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+#agy-console-modal .agy-console-prompt-ref-style:hover {
+  border-color: #3b82f6;
+  color: #93c5fd;
+}
+
+#agy-console-modal .agy-console-prompt-ref-remove {
+  color: #f87171;
+  padding: 1px 6px;
+}
+
+#agy-console-modal .agy-console-prompt-ref-remove:hover {
+  border-color: rgba(248, 113, 113, 0.6);
+  background: rgba(248, 113, 113, 0.12);
+}
+
+/* ---------------- Raw 视图 ---------------- */
+
+#agy-console-modal .agy-console-prompts-raw {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-raw-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-raw-status {
+  flex: 0 0 auto;
+  color: #8b949e;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+#agy-console-modal .agy-console-prompt-raw-status.is-free {
+  color: #3b82f6;
+}
+
+#agy-console-modal .agy-console-prompt-raw-status.is-dirty {
+  color: #f59e0b;
+}
+
+#agy-console-modal .agy-console-prompt-raw-notice {
+  flex: 1 1 120px;
+  min-width: 0;
+  color: #4ade80;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+#agy-console-modal .agy-console-prompt-raw-notice.is-error {
+  color: #f87171;
+}
+
+#agy-console-modal .agy-console-prompt-raw-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+#agy-console-modal .agy-console-prompt-raw-actions .agy-console-btn {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+}
+
+#agy-console-modal .agy-console-prompt-raw-save[hidden] {
+  display: none;
+}
+
+#agy-console-modal .agy-console-prompt-raw-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #12161d;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-raw-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-raw-titles {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-prompt-raw-title {
+  color: #f3f4f6;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+#agy-console-modal .agy-console-prompt-unrec {
+  flex: 0 1 auto;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid #f59e0b;
+  background: #191d24;
+  color: #f59e0b;
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+#agy-console-modal .agy-console-prompt-unrec.agy-hidden {
+  display: none;
+}
+
+#agy-console-modal .agy-console-prompt-guard-toggle {
+  appearance: none;
+  min-height: 22px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #191d24;
+  color: #8b949e;
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+#agy-console-modal .agy-console-prompt-guard-toggle:hover {
+  color: #f3f4f6;
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+#agy-console-modal .agy-console-prompt-guard {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed rgba(255, 255, 255, 0.11);
+  background: #191d24;
+  color: #8b949e;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#agy-console-modal .agy-console-prompt-raw-textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 64px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #191d24;
+  color: #e5e7eb;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.6;
+  resize: vertical;
+}
+
+#agy-console-modal .agy-console-prompt-raw-textarea:focus {
+  outline: none;
+  border-color: #3b82f6;
+}
+
+#agy-console-modal .agy-console-prompt-raw-textarea.is-readonly {
+  opacity: 0.9;
+  cursor: default;
+}
+
+#agy-console-modal .agy-console-prompt-raw-textarea::placeholder {
+  color: #6b7280;
+}
+
+/* ---------------- 遮罩层：添加 / 编辑条目 + 未保存确认框 ---------------- */
+
+#agy-console-modal .agy-console-prompt-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2147483003;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+}
+
+#agy-console-modal .agy-console-prompt-overlay.agy-hidden {
+  display: none;
+}
+
+#agy-console-modal .agy-console-prompt-scrim {
+  position: absolute;
+  inset: 0;
+  border-radius: 16px;
+  background: rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+}
+
+#agy-console-modal .agy-console-prompt-dialog {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+  width: min(420px, 100%);
+  max-height: 100%;
+  overflow-y: auto;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #191d24;
+  box-shadow: 0 20px 44px rgba(0, 0, 0, 0.6);
+  color: #f3f4f6;
+}
+
+#agy-console-modal .agy-console-prompt-dialog-title {
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+#agy-console-modal .agy-console-prompt-dialog-section {
+  align-self: flex-start;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #12161d;
+  color: #8b949e;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+}
+
+#agy-console-modal .agy-console-prompt-dialog-text {
+  color: #8b949e;
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+
+#agy-console-modal .agy-console-prompt-dialog-input,
+#agy-console-modal .agy-console-prompt-dialog-textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #12161d;
+  color: #e5e7eb;
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+#agy-console-modal .agy-console-prompt-dialog-textarea {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  resize: vertical;
+}
+
+#agy-console-modal .agy-console-prompt-dialog-input:focus,
+#agy-console-modal .agy-console-prompt-dialog-textarea:focus {
+  outline: none;
+  border-color: #3b82f6;
+}
+
+#agy-console-modal .agy-console-prompt-dialog-input::placeholder,
+#agy-console-modal .agy-console-prompt-dialog-textarea::placeholder {
+  color: #6b7280;
+}
+
+#agy-console-modal .agy-console-prompt-dialog-count {
+  color: #8b949e;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+#agy-console-modal .agy-console-prompt-dialog-count.is-over {
+  color: #f87171;
+  font-weight: 600;
+}
+
+#agy-console-modal .agy-console-prompt-dialog-error {
+  color: #f87171;
+  font-size: 11px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+#agy-console-modal .agy-console-prompt-dialog-error.agy-hidden {
+  display: none;
+}
+
+#agy-console-modal .agy-console-prompt-dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+#agy-console-modal .agy-console-prompt-dialog-actions .agy-console-btn {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 14px;
+  font-size: 11.5px;
+}
+
+/* ---------------- 窄屏适配（390px 竖屏同样不溢出） ---------------- */
+
+@media (max-width: 640px) {
+  /* 窄屏允许胶囊组自动换行：高度改为自适应，但依旧保持 32px 的最低触控高度。 */
+  #agy-console-modal .agy-console-pill-group {
+    flex-wrap: wrap;
+    min-height: 32px;
+    height: auto;
+  }
+
+  #agy-console-modal .agy-console-prompt-section {
+    padding: 10px 11px;
+  }
+
+  #agy-console-modal .agy-console-prompt-head {
+    gap: 6px 8px;
+  }
+
+  #agy-console-modal .agy-console-prompt-meter {
+    width: 48px;
+  }
+
+  #agy-console-modal .agy-console-prompts-view .agy-console-pill {
+    padding: 2px 8px;
+    font-size: 11px;
+  }
+
+  /* 窄屏：会话切换下拉框占满可用宽度，长对话名照旧省略号收口。 */
+  #agy-console-modal .agy-console-prompt-scope-select {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  #agy-console-modal .agy-console-prompt-item {
+    padding: 7px 8px;
+  }
+
+  #agy-console-modal .agy-console-prompt-item-actions {
+    flex: 1 1 100%;
+    justify-content: flex-end;
+  }
+
+  #agy-console-modal .agy-console-prompt-ref-name {
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 420px) {
+  #agy-console-modal .agy-console-prompt-tail-left {
+    width: 100%;
+  }
+
+  #agy-console-modal .agy-console-prompt-tail-modes {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  #agy-console-modal .agy-console-prompt-add {
+    padding: 2px 8px;
+    font-size: 11px;
+  }
 }

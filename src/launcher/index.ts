@@ -75,9 +75,10 @@ import {
   upsertHookSession,
 } from '../hooks/common.js';
 import { readCompactionSignal } from '../hooks/transcript.js';
+import { AGY_PLUGIN_VERSION } from '../shared/version.js';
 
-/** 与根目录 plugin.json 保持一致的版本号。 */
-const PLUGIN_VERSION = '0.0.1';
+/** 与根目录 package.json 保持一致的版本号（构建期单点注入）。 */
+const PLUGIN_VERSION = AGY_PLUGIN_VERSION;
 
 /* ------------------------------------------------------------------ *
  * 启动模式常量（模块级，供纯函数与入口共同消费）

@@ -41,6 +41,50 @@ import {
   ensureAcpNarrativeWorkspace,
 } from './workspace-guard.js';
 
+/**
+ * 归一化「自定义 systemPrompt 追加」文本。
+ *
+ * 关键契约：调用方即使把完整拼接结果（内置护栏 + 自定义）原样传进来，
+ * 也会被剥掉护栏前缀，保证护栏永远只有一份且恒在最前。
+ */
+function normalizeCustomSystemPromptAppend(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  let value = raw.trim();
+  if (!value) return '';
+  const guard = DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND;
+  if (value === guard) return '';
+  if (value.startsWith(guard)) {
+    value = value.slice(guard.length).trim();
+  }
+  return value;
+}
+
+/**
+ * 合成下发给 `session/new` 的 `systemPrompt.append`。
+ *
+ * 硬红线：无论 `customAppend` 传入什么，结果**永远**以内置 3 行禁工具护栏开头；
+ * 自定义内容只能追加在护栏之后，绝不允许覆盖护栏。
+ */
+export function composeNarrativeSystemPromptAppend(customAppend?: string): string {
+  const guard = DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND;
+  const custom = normalizeCustomSystemPromptAppend(customAppend);
+  return custom ? guard + '\n\n' + custom : guard;
+}
+
+/**
+ * 解析构造期的初始自定义追加文本。
+ *
+ * 兼容历史字段 `systemPromptAppend`：优先 `customSystemPromptAppend`，
+ * 其次把历史字段当作自定义内容处理（护栏仍强制前置）。
+ */
+function resolveInitialCustomSystemPromptAppend(
+  options: { systemPromptAppend?: string; customSystemPromptAppend?: string } | undefined,
+): string {
+  const custom = normalizeCustomSystemPromptAppend(options?.customSystemPromptAppend);
+  if (custom) return custom;
+  return normalizeCustomSystemPromptAppend(options?.systemPromptAppend);
+}
+
 /** 会话记录文件名（位于 `<dataDir>/acp-sessions.json`）。 */
 export const ACP_SESSIONS_FILE_NAME = 'acp-sessions.json';
 
@@ -100,7 +144,8 @@ export class AcpSessionManager {
   private readonly dataDir: string;
   private readonly sessionsFile: string;
   private readonly workspaceDir: string;
-  private readonly systemPromptAppend: string;
+  /** 自定义 systemPrompt 追加（护栏永远由 compose 强制前置，绝不存完整拼接结果）。 */
+  private customSystemPromptAppend: string;
   private readonly logger: AcpLogger;
   private readonly transport: AcpTransport;
 
@@ -126,10 +171,7 @@ export class AcpSessionManager {
     this.sessionsFile = path.join(this.dataDir, ACP_SESSIONS_FILE_NAME);
     this.logger =
       typeof options?.logger === 'function' ? options.logger : createDefaultAcpLogger();
-    this.systemPromptAppend =
-      typeof options?.systemPromptAppend === 'string' && options.systemPromptAppend.trim()
-        ? options.systemPromptAppend.trim()
-        : DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND;
+    this.customSystemPromptAppend = resolveInitialCustomSystemPromptAppend(options);
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.workspaceDir =
       typeof options?.workspaceDir === 'string' && options.workspaceDir.trim()
@@ -288,7 +330,7 @@ export class AcpSessionManager {
       explicitModel || record?.modelId || this.selectedModel || DEFAULT_ACP_MODEL_ID;
     const created = await this.transport.createSession({
       cwd: this.workspaceDir,
-      systemPromptAppend: this.systemPromptAppend,
+      systemPromptAppend: this.buildSystemPromptAppend(),
     });
     // 记录「服务端实际生效的模型」：`set_model` 失败时绝不能把失败的脏模型 ID 落盘，
     // 否则下一次 ensure 会拿这条错误记录去恢复 / 切换，服务端与本地记录彻底漂移。
@@ -438,6 +480,37 @@ export class AcpSessionManager {
     this.loadedEpoch.clear();
   }
 
+  /* ---------------- systemPrompt（Layer 0 系统层） ---------------- */
+
+  /**
+   * 更新自定义 systemPrompt 追加。
+   *
+   * 只保存自定义部分；下发时恒由 `composeNarrativeSystemPromptAppend` 前置内置护栏。
+   */
+  setCustomSystemPromptAppend(customAppend: string): void {
+    this.customSystemPromptAppend = normalizeCustomSystemPromptAppend(customAppend);
+  }
+
+  /** 当前自定义 systemPrompt 追加（不含内置护栏，空串表示无自定义内容）。 */
+  getCustomSystemPromptAppend(): string {
+    return this.customSystemPromptAppend;
+  }
+
+  /** 只读返回内置 3 行禁工具护栏（供前端 Raw 页签「查看内置保护规则」展示）。 */
+  getBuiltinSystemPromptAppend(): string {
+    return DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND;
+  }
+
+  /** 当前实际下发给 `session/new` 的完整 append（内置护栏 + 自定义）。 */
+  getNarrativeSystemPromptAppend(): string {
+    return this.buildSystemPromptAppend();
+  }
+
+  /** 内部统一出口：绝不允许任何调用点绕过护栏拼接。 */
+  private buildSystemPromptAppend(): string {
+    return composeNarrativeSystemPromptAppend(this.customSystemPromptAppend);
+  }
+
   /* ---------------- 模型 ---------------- */
 
   /** 归一化后的全局默认模型。 */
@@ -469,7 +542,7 @@ export class AcpSessionManager {
     try {
       const created = await this.transport.createSession({
         cwd: this.workspaceDir,
-        systemPromptAppend: this.systemPromptAppend,
+        systemPromptAppend: this.buildSystemPromptAppend(),
       });
       this.captureModels(created.models?.availableModels);
       try {

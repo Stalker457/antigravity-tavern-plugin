@@ -36,8 +36,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { writeJsonAtomicSync } from '../shared/atomic-fs.js';
 import {
+  ACP_AGENTS_MD_FILE_NAME,
   DEFAULT_ACP_MODEL_ID,
+  clearTailDispatch,
   normalizeAcpContextUsage,
+  syncWorkspaceAgentsMd,
+  writeTailDispatch,
   type AcpDriverStatus,
   type AcpModelInfo,
   type AcpPromptResult,
@@ -45,6 +49,13 @@ import {
   type AcpUsageStats,
   type AcpEnsureSessionResult,
 } from '../acp-driver/index.js';
+import {
+  TAIL_INTERVAL_DEFAULT,
+  TAIL_INTERVAL_MAX,
+  TAIL_INTERVAL_MIN,
+  type AcpPromptLayersConfig,
+  type PromptLayersCompiledSections,
+} from '../shared/prompt-layers.js';
 import type {
   AcpCacheFreshnessInfo,
   AcpContextBreakdown,
@@ -776,6 +787,44 @@ export interface AcpManagerLike {
   getStatus(chatKey?: string): AcpDriverStatus;
 }
 
+/**
+ * 三层提示词编排存储的最小契约（单测可注入桩）。
+ *
+ * 生产由 `AcpPromptLayersStore` 实现；引擎只用它读取「当前生效尾部文本」、
+ * 判断手动触发预约并推进「隔 N 轮」计数。
+ */
+export interface AcpPromptLayersStoreLike {
+  /**
+   * 某个作用域的配置只读快照（调用方绝不修改）。
+   *
+   * 传入非空 `chatKey` 时返回该对话的生效配置（未定制即全局默认）；
+   * **无参调用 100% 返回全局默认**（所有既有 Stub 无需改动）。
+   */
+  getConfig(chatKey?: string): AcpPromptLayersConfig;
+  /**
+   * 某个作用域的三区实际生效文本（含 Raw 直通）。
+   *
+   * 传入非空 `chatKey` 时按该对话的生效配置编译；无参等价于全局默认。
+   */
+  getEffectiveSections(chatKey?: string): PromptLayersCompiledSections;
+  /** 可选：该 `chatKey` 是否已启用专属覆盖（缺失时按「未定制」处理）。 */
+  hasChatOverride?(chatKey?: string): boolean;
+  /** 隔离工作区绝对路径（`tail-dispatch` 位于其 `.agents` 下）。 */
+  getWorkspaceDir(): string;
+  /** 是否预约了「下一轮立刻投递尾部提醒」（传入 `chatKey` 时按对话隔离）。 */
+  isPendingManualTrigger(chatKey?: string): boolean;
+  /** 设置 / 清零一次性手动触发标记（传入 `chatKey` 时按对话隔离）。 */
+  setPendingManualTrigger(pending: boolean, chatKey?: string): boolean;
+  /** 距上次尾部投递的轮数（只读）。 */
+  getTailTurnCount(chatKey: string): number;
+  /** 推进轮次计数并返回新值。 */
+  advanceTailTurn(chatKey: string): number;
+  /** 清零某个 chatKey 的轮次计数。 */
+  resetTailTurn(chatKey: string): void;
+  /** 可选：清零全部计数。 */
+  resetAllTailTurns?(): void;
+}
+
 /** 协调器为 ACP 引擎提供的广播出口（由 `BridgeCoordinator` 实现）。 */
 export interface AcpEngineBridge {
   /** 广播一份含 ACP 字段的 `STATUS_UPDATE`。 */
@@ -855,6 +904,16 @@ export interface AcpChatEngineOptions {
    * 缺省 `{ mode: 'off' }` 时**零字节注入**，与旧版逐字节一致。
    */
   acpKeepAlive?: AcpKeepAliveConfig;
+  /**
+   * 三层提示词编排存储（可选）。
+   *
+   * 缺省（旧单测 / 纯引擎用例）时行为与历史版本**逐字节一致**：尾部提醒仅由
+   * `acpKeepAlive` 直接拼进用户消息。注入后，三层编排的 `tail` 统一走
+   * `PreInvocation` Hook（`tail-dispatch`）投递，绝不再重复拼进用户消息；
+   * 旧 `custom` 保活文案由迁移后的尾部条目接管，`full_preset` 静态预设刷新
+   * 仍按原有语义保留。
+   */
+  promptLayersStore?: AcpPromptLayersStoreLike | null;
   /**
    * 插件数据目录（可选）：与 {@link dataDir} 同源，用于解析 `bridge-config.json`
    * 里配置的 `acpAppDataDir`。
@@ -1425,6 +1484,63 @@ export class AcpChatEngine {
   };
 
   /**
+   * 三层提示词编排存储（缺省 `null` = 100% 旧行为）。
+   *
+   * 注入后：尾部提醒改由 `tail-dispatch` + `PreInvocation` Hook 投递，
+   * 旧 `custom` 保活文案绝不重复拼进用户消息。
+   */
+  private promptLayersStore: AcpPromptLayersStoreLike | null = null;
+
+  /**
+   * `chatKey` -> **建档时真正下发**的 `systemPrompt` 快照（纯内存，绝不落盘）。
+   *
+   * 语义：只有 `session/new` 真正用某个 `systemPrompt` 建过档，才把该值记成
+   * 基线；此后「当前生效值 !== 基线」才代表**必须换新会话才会生效**。
+   * 大厅 / 首轮未发 / 刚换新会话（无活跃会话）永远不会误报需要刷新。
+   */
+  private readonly appliedSystemPromptByChat = new Map<string, string>();
+
+  /**
+   * 上一次成功同步到磁盘的 `AGENTS.md` 指纹（`workspaceDir + '\0' + agentsText`）。
+   *
+   * 内容一致时**零写盘**；同时会核对磁盘真实状态，防止被外部删除 / 改写后
+   * 仍然误判为「已同步」。`null` 表示缓存无效，下次必须强制核对。
+   */
+  private lastSyncedAgentsKey: string | null = null;
+
+  /**
+   * 按「内容」判定的 `AGENTS.md` 在途批次（极轻量串行锁）。
+   *
+   * - `count === 0`：无任何在途回合，直接放行并成为新批次持有者；
+   * - `text === desiredAgents`：与在途批次**内容完全一致**，零排队共享同一批；
+   * - 否则（不同 `AGENTS.md` 并发）：等待前一批全部结束（`count` 归零）后再切换，
+   *   彻底杜绝两个不同内容互相踩踏同一份 `AGENTS.md`。
+   */
+  private activeAgentsInFlight: {
+    text: string;
+    count: number;
+    waiters: Array<() => void>;
+  } = { text: '', count: 0, waiters: [] };
+
+  /**
+   * 「设置该对话 systemPrompt + `ensureSession`」这一小段临界区的串行锁。
+   *
+   * 为什么需要：会话管理器的 `customSystemPromptAppend` 是**进程级共享状态**，
+   * 而 `session/new` 真正读取它之前还有若干 `await`；若两个对话的首轮同时
+   * 建档，后写的那个值可能被先建档的会话误吃，导致 `session/new` 拿错
+   * `systemPrompt`。只在「该对话很可能要新建会话」时短暂串行，绝不影响
+   * 已加载会话的常规并发。
+   */
+  private ensureSessionAppendLock: Promise<void> = Promise.resolve();
+
+  /**
+   * 会话被重建 / 换新后的回调（供控制器清零 `systemPromptNeedsSessionRefresh`）。
+   *
+   * 纯内存回调，绝不抛错、绝不写日志。
+   */
+  private sessionRebuiltHandler: (() => void) | null = null;
+
+  /**
    * `chatKey` -> 连续划卡次数。
    *
    * 收到 swipe / regenerate 票据时 `+1`；正常前进（send / continue）或换新会话
@@ -1547,6 +1663,7 @@ export class AcpChatEngine {
         ? options.acpSessionPolicy
         : 'sticky';
     this.keepAliveConfig = normalizeKeepAliveConfig(options.acpKeepAlive);
+    this.promptLayersStore = options.promptLayersStore ?? null;
     this.acpAppDataDir =
       typeof options.acpAppDataDir === 'string' ? options.acpAppDataDir.trim() : '';
     const explicitPluginDataDir =
@@ -1562,6 +1679,246 @@ export class AcpChatEngine {
   /** 绑定广播出口（生产在协调器构造完成后调用；缺省时纯引擎静默）。 */
   attachBridge(bridge: AcpEngineBridge | null): void {
     this.bridgeRef = bridge;
+  }
+
+  /**
+   * 注入 / 替换三层提示词编排存储（可传 `null` 恢复 100% 旧行为）。
+   *
+   * 幂等：控制器构造完成后调用一次即可；替换本身绝不触碰磁盘。
+   */
+  attachPromptLayersStore(store: AcpPromptLayersStoreLike | null): void {
+    this.promptLayersStore = store ?? null;
+  }
+
+  /** 当前注入的提示词编排存储（未注入时为 `null`）。 */
+  getPromptLayersStore(): AcpPromptLayersStoreLike | null {
+    return this.promptLayersStore;
+  }
+
+  /**
+   * 该 `chatKey` 是否**确实存在活跃 ACP 会话**（`session/new` 已建档或已恢复）。
+   *
+   * 判据（任一成立即为真）：
+   * 1. 会话管理器实时状态里存在合法非空 `sessionId`；
+   * 2. 跨进程恢复的 Diff 基线里存在合法非空 `sessionId`（`session/resume` 可用）；
+   *
+   * 刚被手动换新 / 无状态回收（`freshlyClearedChats`）的 `chatKey` 恒为 `false`，
+   * 大厅（空 `chatKey`）同样恒为 `false`：绝不把「还没发过首轮」误判成有会话。
+   */
+  hasActiveSessionForChat(chatKey: string): boolean {
+    const key = normalizeAcpChatKey(chatKey);
+    if (!key) return false;
+    // 刚被手动换新 / 无状态回收：严格视为「没有活跃会话」，绝不误亮刷新提示。
+    if (this.freshlyClearedChats.has(key)) return false;
+    // 1) 会话管理器实时状态是**权威证据**：只要驱动确实绑定了非空 sessionId
+    //    就代表该对话已经建过档（`session/new` 已真实发生）。
+    try {
+      const status = this.manager.getStatus(key);
+      const live = String(status?.session?.sessionId ?? '').trim();
+      if (live.length > 0) return true;
+    } catch {
+      // 驱动不可用：继续看跨进程恢复的 Diff 基线。
+    }
+    // 2) 服务重启早期驱动尚未建会话，但磁盘基线里恢复了合法会话 ID：
+    //    同属「该对话已有可恢复的 ACP 会话」。
+    const stored = String(this.diffStates.get(key)?.sessionId ?? '').trim();
+    return isValidAcpSessionId(stored);
+  }
+
+  /** 该 `chatKey` 建档时真正下发的 `systemPrompt` 快照（无记录时 `null`）。 */
+  getAppliedSystemPromptForChat(chatKey: string): string | null {
+    const key = normalizeAcpChatKey(chatKey);
+    if (!key) return null;
+    const applied = this.appliedSystemPromptByChat.get(key);
+    return typeof applied === 'string' ? applied : null;
+  }
+
+  /**
+   * 精确判定「当前生效 `systemPrompt` 是否需要换新会话才会生效」。
+   *
+   * 红线（彻底消除未进对话 / 未发首轮误提示）：
+   * - 该 `chatKey` **没有**活跃 ACP 会话 → 恒 `false`；
+   * - 从未记录过建档基线（`applied === null`）→ 恒 `false`；
+   * - 否则仅在「当前生效值 !== 建档快照」时为 `true`。
+   */
+  needsSystemPromptRefreshForChat(chatKey: string, currentEffectiveSystemPrompt: string): boolean {
+    const key = normalizeAcpChatKey(chatKey);
+    if (!key) return false;
+    if (!this.hasActiveSessionForChat(key)) return false;
+    const applied = this.getAppliedSystemPromptForChat(key);
+    if (applied === null) return false;
+    return String(currentEffectiveSystemPrompt ?? '') !== applied;
+  }
+
+  /**
+   * 作废 `AGENTS.md` 同步缓存（外部改写配置后由控制器调用）。
+   *
+   * 只清指纹、**绝不写盘**：下一次回合开始前会强制核对磁盘真实状态并按需重同步。
+   */
+  invalidateAgentsSyncCache(): void {
+    this.lastSyncedAgentsKey = null;
+  }
+
+  /** 某 `chatKey` 当前生效的 `AGENTS.md` 文本（未注入 store / 异常时为空串）。 */
+  private resolveDesiredAgentsForChat(chatKey: string): string {
+    const store = this.promptLayersStore;
+    if (!store) return '';
+    try {
+      return String(store.getEffectiveSections(chatKey)?.agents ?? '');
+    } catch {
+      return '';
+    }
+  }
+
+  /** 某 `chatKey` 当前生效的 `systemPrompt` 文本（未注入 store / 异常时为空串）。 */
+  private resolveDesiredSystemPromptForChat(chatKey: string): string {
+    const store = this.promptLayersStore;
+    if (!store) return '';
+    try {
+      return String(store.getEffectiveSections(chatKey)?.systemPrompt ?? '');
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * 取得一轮的 `AGENTS.md` 串行槽位（按内容判定，绝不无脑排队）。
+   *
+   * - 无在途批次 → 立刻成为持有者（零等待）；
+   * - 与在途批次内容完全一致 → 共享同一批（零等待，计数 +1）；
+   * - 内容不同 → 挂起等待，前一批全部结束后重新竞争，直到成为持有者。
+   *
+   * @returns 幂等的释放函数（**必须**在该轮真正结束的 `finally` 中调用）。
+   */
+  /** 串行执行「设置 systemPrompt + ensureSession」（异常安全，绝不死锁）。 */
+  private async withEnsureSessionAppendLock<T>(task: () => Promise<T>): Promise<T> {
+    const previous = this.ensureSessionAppendLock;
+    let release!: () => void;
+    this.ensureSessionAppendLock = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      await previous.catch(() => undefined);
+    } catch {
+      // 前一个任务的链异常绝不允许阻塞本次任务。
+    }
+    try {
+      return await task();
+    } finally {
+      release();
+    }
+  }
+
+  private async acquireAgentsSyncSlot(desiredAgents: string): Promise<() => void> {
+    const state = this.activeAgentsInFlight;
+    for (;;) {
+      if (state.count === 0) {
+        state.text = desiredAgents;
+        state.count = 1;
+        return () => this.releaseAgentsSyncSlot();
+      }
+      if (state.text === desiredAgents) {
+        state.count += 1;
+        return () => this.releaseAgentsSyncSlot();
+      }
+      await new Promise<void>((resolve) => {
+        state.waiters.push(resolve);
+      });
+    }
+  }
+
+  /** 释放在途槽位：计数归零后唤醒全部等待者重新竞争。 */
+  private releaseAgentsSyncSlot(): void {
+    const state = this.activeAgentsInFlight;
+    state.count = Math.max(0, state.count - 1);
+    if (state.count > 0) return;
+    state.text = '';
+    const waiters = state.waiters.splice(0, state.waiters.length);
+    for (const wake of waiters) {
+      try {
+        wake();
+      } catch {
+        // 唤醒失败绝不阻断收尾。
+      }
+    }
+  }
+
+  /**
+   * 把某对话生效的 `AGENTS.md` 同步到工作区（内容比对缓存，内容不变零写盘）。
+   *
+   * 幂等且异常安全：任一环节失败只记脱敏错误码，绝不影响回合。
+   */
+  private syncAgentsMdForChat(workspaceDir: string, agentsText: string): void {
+    if (!workspaceDir) return;
+    const desired = typeof agentsText === 'string' ? agentsText : '';
+    const fingerprint = workspaceDir + '\u0000' + desired;
+    // 1) 内容指纹命中 + 磁盘存在性一致 → **零 IO 零写盘**直接返回。
+    if (
+      this.lastSyncedAgentsKey === fingerprint &&
+      this.agentsMdPresenceMatches(workspaceDir, desired)
+    ) {
+      return;
+    }
+    // 2) 指纹失效（切换对话 / 外部改写 / 缓存作废）但磁盘内容已经一致 →
+    //    只刷新指纹，绝不重复写盘。
+    if (this.agentsMdMatchesDisk(workspaceDir, desired)) {
+      this.lastSyncedAgentsKey = fingerprint;
+      return;
+    }
+    // 3) 真正需要切换：原子写入（空内容 = 物理删除）。
+    try {
+      syncWorkspaceAgentsMd(workspaceDir, desired);
+      this.lastSyncedAgentsKey = fingerprint;
+    } catch (error) {
+      // 只回显错误码，绝不回显任何提示词正文 / 未脱敏路径。
+      this.lastSyncedAgentsKey = null;
+      this.log('warn', 'AGENTS.md sync failed code=' + describeErrorCode(error));
+    }
+  }
+
+  /** 磁盘上的 `AGENTS.md` 存在性是否与期望一致（空内容 = 文件必须不存在）。 */
+  private agentsMdPresenceMatches(workspaceDir: string, desired: string): boolean {
+    try {
+      const exists = fs.existsSync(path.join(workspaceDir, ACP_AGENTS_MD_FILE_NAME));
+      return desired.trim().length === 0 ? !exists : exists;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 磁盘上的 `AGENTS.md` 是否与期望内容完全一致（防止外部删除 / 改写）。 */
+  private agentsMdMatchesDisk(workspaceDir: string, desired: string): boolean {
+    const file = path.join(workspaceDir, ACP_AGENTS_MD_FILE_NAME);
+    try {
+      if (desired.trim().length === 0) return !fs.existsSync(file);
+      if (!fs.existsSync(file)) return false;
+      return fs.readFileSync(file, 'utf8') === desired;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 注册「会话已重建 / 换新」回调（控制器据此清零刷新提示）。 */
+  setSessionRebuiltHandler(handler: (() => void) | null): void {
+    this.sessionRebuiltHandler = typeof handler === 'function' ? handler : null;
+  }
+
+  /**
+   * 动态更新自定义 `systemPrompt` 追加（恒由会话管理器前置内置护栏）。
+   *
+   * @returns 会话管理器是否真的支持该能力。
+   */
+  setCustomSystemPromptAppend(text: string): boolean {
+    const manager = this.manager as AcpManagerLike & {
+      setCustomSystemPromptAppend?: (value: string) => void;
+    };
+    if (typeof manager.setCustomSystemPromptAppend !== 'function') return false;
+    try {
+      manager.setCustomSystemPromptAppend(typeof text === 'string' ? text : '');
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -2145,6 +2502,8 @@ export class AcpChatEngine {
     const requested = typeof source.model === 'string' ? source.model.trim() : '';
     try {
       await this.manager.resetSession(chatKey, requested || undefined);
+      // 换新会话 = 旧建档快照作废：该对话回到「未建档」状态（刷新提示必须清零）。
+      this.appliedSystemPromptByChat.delete(chatKey);
       this.resetDiffBaseline(chatKey);
       // 换新档 = 全新上下文：该会话的运行期检视轨迹必须一并清空，
       // 绝不让上一档的提示词 / 回复正文残留在 RAM 里。
@@ -2157,6 +2516,9 @@ export class AcpChatEngine {
       // Batch 2：换新档 = 全新上下文，该 chatKey 的全部会话保鲜运行期状态必须
       // 立刻归零（cacheFreshness.lastTurnAt 回到 null、sessionRefreshHint 清空）。
       this.resetFreshnessRuntimeState(chatKey);
+      // 三层编排：换新后新会话将按当前 systemPrompt 创建，尾部轮次归零。
+      this.resetTailTurnForChat(chatKey);
+      this.notifySessionRebuilt();
       // 手动换新的严格归零：置位纯内存哨兵，保证「已清空的 chatKey」绝不会从旧
       // 账本回填上一档会话的旧 lastTurnAt，直到下一轮新对话真正完成。
       this.freshlyClearedChats.add(chatKey);
@@ -2338,8 +2700,13 @@ export class AcpChatEngine {
       } catch {
         // `session/close` 静默容错：关闭失败绝不阻断新一轮建会话。
       }
+      // 会话回收 = 建档快照作废（本轮稍后会重新 `session/new` 并记录新基线）。
+      this.appliedSystemPromptByChat.delete(chatKey);
       this.resetDiffBaseline(chatKey);
       this.resetFreshnessRuntimeState(chatKey);
+      // 每轮无状态 = 马上重建会话：尾部提醒轮次归零，并通知控制器刷新基线。
+      this.resetTailTurnForChat(chatKey);
+      this.notifySessionRebuilt();
       // 会话已被回收 = 全新上下文：本轮结束前绝不从旧账本回填上一轮时间戳
       //（afterTurnCommitted 提交本轮基线时会解除哨兵）。
       this.freshlyClearedChats.add(chatKey);
@@ -2385,8 +2752,13 @@ export class AcpChatEngine {
           // 关闭异常静默降级：仍然作废基线，下一轮走全量重建。
           resetApplied = false;
         }
+        // 自动洗白 = 旧建档快照作废（本轮稍后重建会话时重新记录基线）。
+        this.appliedSystemPromptByChat.delete(chatKey);
         this.resetDiffBaseline(chatKey);
         this.resetFreshnessRuntimeState(chatKey);
+        // 自动洗白 = 马上重建会话：尾部提醒轮次归零，并通知控制器刷新基线。
+        this.resetTailTurnForChat(chatKey);
+        this.notifySessionRebuilt();
         // 自动洗白 = 全新上下文：与手动换新同口径，旧账本时间戳绝不回填。
         this.freshlyClearedChats.add(chatKey);
         this.lastContextUsage = null;
@@ -2417,12 +2789,35 @@ export class AcpChatEngine {
     let recreated = false;
     /** 本轮真正绑定的 ACP 会话 ID（提交基线时随记录一起落盘）。 */
     let ensuredSessionId = '';
+    /**
+     * 本轮 `chatKey` 生效的 `systemPrompt`（不含内置护栏）。
+     *
+     * 红线：必须在 `ensureSession` **之前**写好，保证 `session/new` 真正建档时
+     * 拿到的就是**这个对话自己**的 `systemPrompt`（按 chatKey 精准投递）。
+     */
+    let desiredSystemPromptForChat = '';
     /** 详细诊断：会话准备（`session/new | session/resume`）耗时起点。 */
     const debugSessionStart = this.debugClock();
     /** 详细诊断：本轮会话来源（`new` / `resume`），由 driven 结果如实给出。 */
     let debugSessionMode = 'unknown';
     try {
-      const ensured = await this.manager.ensureSession(chatKey, modelForRequest);
+      let ensured: AcpEnsureSessionResult;
+      if (this.promptLayersStore) {
+        // 建档前热下发该对话的 systemPrompt：内置护栏由会话管理器恒前置。
+        desiredSystemPromptForChat = this.resolveDesiredSystemPromptForChat(chatKey);
+        const prepareSession = async (): Promise<AcpEnsureSessionResult> => {
+          this.setCustomSystemPromptAppend(desiredSystemPromptForChat);
+          return this.manager.ensureSession(chatKey, modelForRequest);
+        };
+        // 已加载会话不会触发 `session/new`：直接并发，零额外串行开销；
+        // 只有「很可能要新建会话」的场景才短暂串行，保证 `session/new` 拿到
+        // 的确实是这个 chatKey 自己的 systemPrompt。
+        ensured = this.hasActiveSessionForChat(chatKey)
+          ? await prepareSession()
+          : await this.withEnsureSessionAppendLock(prepareSession);
+      } else {
+        ensured = await this.manager.ensureSession(chatKey, modelForRequest);
+      }
       ensuredSessionId = String(ensured?.sessionId ?? '').trim();
       debugSessionMode = ensured?.resumed === true ? 'resume' : 'new';
       const storedSessionId = this.diffStates.get(chatKey)?.sessionId ?? '';
@@ -2446,10 +2841,24 @@ export class AcpChatEngine {
         this.lastContextUsage = null;
         this.lastPromptComposition = null;
         this.lastContextBreakdown = null;
+        // 会话重建 = 新会话已按当前生效 systemPrompt 创建：尾部轮次归零。
+        this.resetTailTurnForChat(chatKey);
+        // 建档快照：`session/new` 真正下发的就是这个对话自己的 systemPrompt，
+        // 它才是「是否需要换新会话才生效」的唯一基线。
+        if (this.promptLayersStore) {
+          this.appliedSystemPromptByChat.set(chatKey, desiredSystemPromptForChat);
+        }
+        this.notifySessionRebuilt();
       } else {
         // 同一 `session/resume`（ST 重启 / 刷新页面）：立刻把持久化的占用同步
         // 回来，外部状态栏的上下文百分比胶囊首屏即可见，无需等下一轮生成。
         this.syncContextUsageFromSession(chatKey);
+        // 服务重启后恢复了旧会话：内存里没有任何建档基线时，把**当前生效值**
+        // 记为基线，避免重启后第一屏就误亮「需要刷新会话」（旧会话无法反查
+        // 当时真正下发的 systemPrompt，只能以现状为准）。
+        if (this.promptLayersStore && !this.appliedSystemPromptByChat.has(chatKey)) {
+          this.appliedSystemPromptByChat.set(chatKey, desiredSystemPromptForChat);
+        }
       }
     } catch (error) {
       this.log('warn', 'ensureSession failed');
@@ -2565,15 +2974,56 @@ export class AcpChatEngine {
     // 绝不产生任何后台静默请求（严守 HumanIntentGate）。
     const forcedKeepAliveKind: AcpKeepAliveOnceKind | null =
       this.forceKeepAliveOnceByChat.get(chatKey) ?? null;
+    // ---- 方案 1A：`promptLayers.tail` 是尾部提醒与完整预设保活的唯一真相源 ----
+    // 注入 `promptLayersStore` 后，本轮是否触发**只**由 `promptLayers.tail` 的
+    // 触发状态机决定（`off` / `every` / `interval` / `manual` +
+    // `pendingManualTrigger`），并同时驱动两条互不重叠的投递：
+    // 1. 非空静态尾部文本 → `PreInvocation` Hook（`tail-dispatch`，写后 finally 清理）；
+    // 2. `tail.includeFullPreset === true` → 增量回合重灌酒馆原生静态预设 + 角色卡。
+    //
+    // 位置红线：必须在 `buildKeepAlivePlan` 之前判定 —— 否则「静态尾部为空、
+    // 但需要重灌完整预设」的触发轮会被误判成「无内容」而漏灌。本方法只做纯
+    // 内存计数 / 预约判定，绝不读写任何提示词正文。
+    const tailDispatchPlan = this.planTailDispatch(chatKey);
+    const storeManaged = this.promptLayersStore !== null;
+    // 三层编排注入时：旧 `full_preset` 的静态预设刷新语义已全部归口到
+    // `tail.includeFullPreset`，**绝不**再因 `bridge-config.json` 的残留配置
+    // 擅自重灌完整预设。旧 `custom` 仅在尾部为空时保留兜底（迁移尚未发生 /
+    // 用户只改了老控制中心），且因为尾部为空绝不会重复注入。
+    //
+    // 未注入 store 时保持既有 `acpKeepAlive` 行为 100% 不变（零回归）。
+    const hasStoreTailText = this.hasStoreTailText(chatKey);
+    const legacyKeepAliveForTurn: AcpKeepAliveConfig = storeManaged
+      ? {
+          ...keepAlive,
+          mode: hasStoreTailText
+            ? 'off'
+            : keepAlive.mode === 'custom'
+              ? 'custom'
+              : 'off',
+          customText: hasStoreTailText ? '' : keepAlive.customText,
+        }
+      : keepAlive;
+    const legacyForcedKind: AcpKeepAliveOnceKind | null = storeManaged
+      ? forcedKeepAliveKind
+      : !hasStoreTailText
+        ? forcedKeepAliveKind
+        : forcedKeepAliveKind === 'full_preset' ||
+            (forcedKeepAliveKind === 'configured' && keepAlive.mode === 'full_preset')
+          ? 'full_preset'
+          : null;
+    const includeFullPresetThisTurn = tailDispatchPlan?.includeFullPreset === true;
     const keepAlivePlan = this.buildKeepAlivePlan({
       chatKey,
       messages,
       lastUserInput,
       diff,
-      keepAlive,
+      keepAlive: legacyKeepAliveForTurn,
       isSwipeTurn,
       isContinue,
-      forcedKind: forcedKeepAliveKind,
+      forcedKind: legacyForcedKind,
+      storeManaged,
+      includeFullPreset: includeFullPresetThisTurn,
     });
     const keepAliveText = keepAlivePlan ? keepAlivePlan.text : '';
     if (keepAlivePlan?.forced && keepAliveText.length > 0) {
@@ -2586,6 +3036,20 @@ export class AcpChatEngine {
         meta: {
           mode: keepAlive.mode,
           forced: forcedKeepAliveKind ?? 'configured',
+          diffMode: diff?.mode ?? 'unknown',
+        },
+      });
+    }
+    if (includeFullPresetThisTurn && keepAliveText.length > 0 && !keepAlivePlan?.forced) {
+      // 方案 1A 脱敏诊断：只记触发来源 / 模式 / 字节数，绝不含任何预设正文。
+      this.recordDiagnostic({
+        level: 'info',
+        category: 'turn',
+        summary: '已按尾部触发周期重灌酒馆静态预设',
+        meta: {
+          mode: 'full_preset',
+          manual: tailDispatchPlan?.manual === true,
+          bytes: Buffer.byteLength(keepAliveText, 'utf8'),
           diffMode: diff?.mode ?? 'unknown',
         },
       });
@@ -2781,6 +3245,19 @@ export class AcpChatEngine {
       }));
     };
 
+    // ---- 三层尾部提醒：本轮是否触发只由 `tail.mode` / `pendingManualTrigger` 决定 ----
+    // 判定已在 `buildKeepAlivePlan` 之前完成（同一份 `tailDispatchPlan` 同时驱动
+    // 完整预设重灌）；真正的写入放在下方 try 内、`session/prompt` 之前，
+    // finally 无条件清理。
+    let tailDispatchWorkspace = '';
+    /**
+     * 本轮持有的 `AGENTS.md` 串行槽位释放函数。
+     *
+     * 红线：必须在 `finally` 里释放 —— 正常 / 取消 / 异常三条路径都要唤醒
+     * 等待不同 `AGENTS.md` 的并发回合，绝不让锁永久悬挂。
+     */
+    let releaseAgentsSlot: (() => void) | null = null;
+
     this.inFlight += 1;
     // 立刻广播 busy=true，让前端即时显示「ACP 生成中」。
     this.broadcastStatus(chatKey);
@@ -2811,6 +3288,59 @@ export class AcpChatEngine {
     };
 
     try {
+      // ---- 方式 A：发送前按本轮 `chatKey` 热切换 `<workspace>/AGENTS.md` ----
+      // 红线：必须在 `session/prompt` 真正发出之前完成；不同内容并发时先等前一批
+      // 在途回合结束（极轻量按内容串行锁），保证各自发出那一刻磁盘 100% 匹配。
+      // 内容一致时**零写盘**（内存指纹 + 磁盘真实状态双重核对）。
+      if (this.promptLayersStore) {
+        try {
+          const store = this.promptLayersStore;
+          const workspace = String(store.getWorkspaceDir() ?? '');
+          if (workspace) {
+            const desiredAgents = this.resolveDesiredAgentsForChat(chatKey);
+            releaseAgentsSlot = await this.acquireAgentsSyncSlot(desiredAgents);
+            this.syncAgentsMdForChat(workspace, desiredAgents);
+          }
+        } catch (error) {
+          // 只回显错误码：绝不把 AGENTS.md 正文写进任何日志。
+          this.log('warn', 'agents.md hot switch failed code=' + describeErrorCode(error));
+        }
+      }
+
+      // 红线：`session/prompt` 之前写入本轮尾部提醒；触发后由 finally 无条件清理，
+      // 多聊天并发按 sessionId 隔离，绝不串台。
+      //
+      // 方案 1A：`tailDispatchPlan` 非空只代表「本轮按 tail 状态机触发」；静态尾部
+      // 文本为空时（仅 `includeFullPreset` 打开）绝不写入空投递文件，完整预设重灌
+      // 已通过 `buildKeepAlivePlan` 拼进本轮用户消息。
+      if (tailDispatchPlan && tailDispatchPlan.text.trim().length > 0) {
+        const store = this.promptLayersStore;
+        try {
+          const workspace = store ? String(store.getWorkspaceDir() ?? '') : '';
+          if (store && ensuredSessionId && workspace) {
+            writeTailDispatch(workspace, ensuredSessionId, tailDispatchPlan.text);
+            tailDispatchWorkspace = workspace;
+            // 手动预约只在真正写入成功后消费（按当前 chatKey 精准消费，绝不误清其他对话）。
+            if (tailDispatchPlan.manual) store.setPendingManualTrigger(false, chatKey);
+            // 脱敏诊断：只记模式 / 是否手动 / 字节数，**绝不含任何正文**。
+            this.recordDiagnostic({
+              level: 'info',
+              category: 'turn',
+              summary: '已为下一轮写入尾部提醒投递（PreInvocation）',
+              meta: {
+                mode: tailDispatchPlan.mode,
+                manual: tailDispatchPlan.manual,
+                bytes: tailDispatchPlan.bytes,
+              },
+            });
+          }
+        } catch (error) {
+          // 只回显错误码：绝不把投递文本或路径正文写进任何日志。
+          this.log('warn', 'tail dispatch write failed code=' + describeErrorCode(error));
+          tailDispatchWorkspace = '';
+        }
+      }
+
       if (isStream) {
         this.writeSseHeaders(res);
         // 首包前保活：模型思考首字节前每 10 秒写一行 SSE 注释。
@@ -2933,6 +3463,11 @@ export class AcpChatEngine {
           isSwipeTurn,
           autoCleanedThisTurn,
           forcedKeepAliveKind,
+          // 方案 1A：静态尾部为空时，完整预设重灌是唯一的注入内容，预约必须在
+          // 成功提交基线后消费（尾部文本非空的路径已在写盘成功后消费）。
+          tailDispatchPlan?.manual === true &&
+            tailDispatchPlan.includeFullPreset === true &&
+            tailDispatchPlan.text.trim().length === 0,
         );
         const elapsedMs = measureElapsed();
         this.appendUsageLedger({
@@ -3009,6 +3544,11 @@ export class AcpChatEngine {
         isSwipeTurn,
         autoCleanedThisTurn,
         forcedKeepAliveKind,
+        // 方案 1A：静态尾部为空时，完整预设重灌是唯一的注入内容，预约必须在
+        // 成功提交基线后消费（尾部文本非空的路径已在写盘成功后消费）。
+        tailDispatchPlan?.manual === true &&
+          tailDispatchPlan.includeFullPreset === true &&
+          tailDispatchPlan.text.trim().length === 0,
       );
       const elapsedMs = measureElapsed();
       this.appendUsageLedger({
@@ -3119,11 +3659,31 @@ export class AcpChatEngine {
       return { ok: true, streamed: isStream, chatKey, textLength: 0 };
     } finally {
       stopKeepAlive();
+      // 三层尾部提醒：正常结束 / 取消 / 超时 / 异常一律精准清理本会话投递文件。
+      if (this.promptLayersStore && ensuredSessionId) {
+        try {
+          const workspace =
+            tailDispatchWorkspace || String(this.promptLayersStore.getWorkspaceDir() ?? '');
+          if (workspace) clearTailDispatch(workspace, ensuredSessionId);
+        } catch {
+          // 清理失败绝不影响回合收尾（文件最多留到下次启动的过期清理）。
+        }
+      }
       // 先回退计数再广播，确保正常结束 / 取消 / 出错三条路径都会让前端收到
       // busy=false（并顺带带上最新 lastUsage / acpSessionId）。
       this.inFlight = Math.max(0, this.inFlight - 1);
       detach();
       this.broadcastStatus(chatKey);
+      // `AGENTS.md` 槽位最后释放：唤醒等待不同内容的并发回合，绝不让锁悬挂。
+      if (releaseAgentsSlot) {
+        const release = releaseAgentsSlot;
+        releaseAgentsSlot = null;
+        try {
+          release();
+        } catch {
+          // 释放异常绝不影响回合收尾。
+        }
+      }
     }
   }
 
@@ -3397,6 +3957,11 @@ export class AcpChatEngine {
    * `full_preset` 模式重灌酒馆原生静态预设 + 角色卡（**绝不含历史对话与动态
    * NAI 召回与 Markdown 数据表**）。
    *
+   * 方案 1A：注入 `promptLayersStore`（`storeManaged`）后，完整预设重灌的
+   * **唯一真相源**是 `tail.includeFullPreset`（`includeFullPreset` 入参）；
+   * 旧 `acpKeepAlive.mode === 'full_preset'` 预约只用于如实消费预约态，绝不
+   * 再擅自重灌完整预设。
+   *
    * 红线：`customText` 绝不进入任何日志 / 诊断记录。
    */
   private buildKeepAlivePlan(input: {
@@ -3408,14 +3973,23 @@ export class AcpChatEngine {
     isSwipeTurn: boolean;
     isContinue: boolean;
     forcedKind?: AcpKeepAliveOnceKind | null;
+    /** 方案 1A：是否由 `promptLayers.tail` 接管完整预设重灌（注入 store 时恒 true）。 */
+    storeManaged?: boolean;
+    /** 方案 1A：本轮 tail 触发状态机是否命中 `tail.includeFullPreset`。 */
+    includeFullPreset?: boolean;
   }): { text: string; nextCount: number; reset: boolean; forced: boolean } | null {
     try {
       const keepAlive = input.keepAlive;
       // `full` 首轮 / `stateless` 轮本来就发完整预设，绝不重复叠加第二份。
       if (input.diff?.mode !== 'incremental') return null;
       const forcedKind = input.forcedKind ?? null;
-      // 无预约时保持旧语义：`off` 恒 0 字节，且绝不推进任何计数器。
-      if (!forcedKind && (!keepAlive || keepAlive.mode === 'off')) return null;
+      const storeManaged = input.storeManaged === true;
+      // 注入 store 后，完整预设重灌只能由 `tail.includeFullPreset` 打开。
+      const includeFullPreset = storeManaged && input.includeFullPreset === true;
+      // 无预约且无完整预设触发时保持旧语义：`off` 恒 0 字节，且绝不推进计数器。
+      if (!forcedKind && !includeFullPreset && (!keepAlive || keepAlive.mode === 'off')) {
+        return null;
+      }
       const interval = Math.max(
         ACP_KEEP_ALIVE_INTERVAL_MIN,
         Math.min(
@@ -3428,8 +4002,8 @@ export class AcpChatEngine {
         Math.trunc(this.incrementalTurnsSinceKeepAliveByChat.get(input.chatKey) ?? 0),
       );
       const nextCount = previous + 1;
-      // 预约存在时无视刷新间隔，本轮立刻触发一次。
-      if (!forcedKind && nextCount < interval) {
+      // 预约 / 完整预设触发存在时无视刷新间隔，本轮立刻触发一次。
+      if (!forcedKind && !includeFullPreset && nextCount < interval) {
         return { text: '', nextCount, reset: false, forced: false };
       }
 
@@ -3447,18 +4021,31 @@ export class AcpChatEngine {
         return formatCoreReminder(blocks) ?? '';
       };
 
-      // 判定本次真正使用的模式：预约语义覆盖常规模式。
-      // - 预约 `full_preset` → 一次性完整静态预设刷新（无视持久化的 `off`）；
+      // 判定本次真正使用的模式：尾部触发 > 预约语义 > 常规模式。
+      // - 尾部 `includeFullPreset` → 完整静态预设刷新（方案 1A 唯一真相源）；
+      // - 预约 `full_preset` → 非 store 模式的一次性完整刷新（无视持久化 `off`）；
       // - 预约 `configured` → 按当时最新持久化配置；被改成 `off` 时兜底
-      //   `full_preset`（与预约语义一致，优先保证绝不发空段）。
-      const effectiveMode: AcpKeepAliveConfig['mode'] = forcedKind
-        ? forcedKind === 'full_preset'
-          ? 'full_preset'
-          : keepAlive.mode === 'custom'
-            ? 'custom'
-            : 'full_preset'
-        : keepAlive.mode;
-      if (effectiveMode === 'off') return null;
+      //   `full_preset`（仅非 store 模式，与旧语义逐字节一致）；
+      // - 注入 store 后，旧 `full_preset` 预约一律不再重灌，只如实消费预约态。
+      const effectiveMode: AcpKeepAliveConfig['mode'] = includeFullPreset
+        ? 'full_preset'
+        : forcedKind
+          ? forcedKind === 'full_preset'
+            ? storeManaged
+              ? 'off'
+              : 'full_preset'
+            : keepAlive.mode === 'custom'
+              ? 'custom'
+              : storeManaged
+                ? 'off'
+                : 'full_preset'
+          : keepAlive.mode;
+      if (effectiveMode === 'off') {
+        if (!forcedKind) return null;
+        // 预约已兑现但没有可注入内容：如实回报「本轮未注入」，由调用方在成功
+        // 提交基线时消费预约（绝不发空段、也绝不无限重试）。
+        return { text: '', nextCount, reset: false, forced: true };
+      }
 
       if (effectiveMode === 'custom') {
         const content = String(keepAlive.customText ?? '').trim();
@@ -3489,6 +4076,132 @@ export class AcpChatEngine {
     }
   }
 
+  /* ---------------- 内部：三层尾部提醒（PreInvocation 投递） ---------------- */
+
+  /**
+   * 计算本轮 tail 触发状态（纯内存，绝不触碰磁盘）。
+   *
+   * 方案 1A：注入 `promptLayersStore` 后，这是尾部提醒与完整预设保活的
+   * **唯一触发状态机**：
+   * - 静态尾部文本与 `tail.includeFullPreset` 均为空 → 不触发（`off` / `manual`
+   *   无预约时顺带清零该聊天键的轮次计数）；
+   * - `pendingManualTrigger` → 无视模式立刻触发（消费由调用方在写入 / 重灌
+   *   成功后执行）；
+   * - `every` → 每轮触发；`interval` → 距上次触发达到 `intervalTurns` 轮触发；
+   * - `off` / `manual`（无预约）→ 不触发，并清零该聊天键的轮次计数。
+   *
+   * 静态尾部文本为空但 `includeFullPreset === true` 时**依然推进状态机**：
+   * 完整预设重灌绝不能因为尾部文本为空而被跳过。
+   *
+   * @returns 本轮触发元数据（文本可能为空）；不触发时返回 `null`。
+   */
+  private planTailDispatch(chatKey: string): {
+    text: string;
+    manual: boolean;
+    mode: string;
+    bytes: number;
+    /** 本轮 tail 是否开启了完整预设重灌（`tail.includeFullPreset`）。 */
+    includeFullPreset: boolean;
+  } | null {
+    const store = this.promptLayersStore;
+    if (!store) return null;
+    let config: AcpPromptLayersConfig;
+    let sections: PromptLayersCompiledSections;
+    try {
+      // 按对话精准读取：`tail.mode` / `intervalTurns` / `includeFullPreset` /
+      // 引用与正文全部取该 `chatKey` 的生效配置（未定制时即全局默认）。
+      config = store.getConfig(chatKey);
+      sections = store.getEffectiveSections(chatKey);
+    } catch {
+      return null;
+    }
+    const text = String(sections?.tail ?? '');
+    const includeFullPreset = config?.tail?.includeFullPreset === true;
+    const hasTailText = text.trim().length > 0;
+    const manual = store.isPendingManualTrigger(chatKey) === true;
+    const mode = config?.tail?.mode;
+
+    // 没有任何可注入内容：不发空投递，且自动清掉该对话潜伏的手动预约，避免日后补内容时意外触发。
+    if (!hasTailText && !includeFullPreset) {
+      if (manual) {
+        try {
+          store.setPendingManualTrigger(false, chatKey);
+        } catch {
+          // 清零失败绝不阻断本轮。
+        }
+      }
+      if (!manual && (mode === 'off' || mode === 'manual')) {
+        this.resetTailTurnForChat(chatKey);
+      }
+      return null;
+    }
+    if (!manual && (mode === 'off' || mode === 'manual')) {
+      this.resetTailTurnForChat(chatKey);
+      return null;
+    }
+
+    let count = 0;
+    try {
+      count = store.advanceTailTurn(chatKey);
+    } catch {
+      count = 1;
+    }
+    const interval = Math.max(
+      TAIL_INTERVAL_MIN,
+      Math.min(
+        TAIL_INTERVAL_MAX,
+        Math.trunc(Number(config?.tail?.intervalTurns) || TAIL_INTERVAL_DEFAULT),
+      ),
+    );
+    const triggered = manual || mode === 'every' || (mode === 'interval' && count >= interval);
+    if (!triggered) return null;
+    this.resetTailTurnForChat(chatKey);
+    return {
+      text,
+      manual,
+      mode: String(mode ?? 'interval'),
+      bytes: Buffer.byteLength(text, 'utf8'),
+      includeFullPreset,
+    };
+  }
+
+  /**
+   * 三层编排在某作用域是否存在非空生效尾部文本（纯内存，异常安全）。
+   *
+   * 传入 `chatKey` 时按该对话的生效配置判定（未定制即全局默认）。
+   */
+  private hasStoreTailText(chatKey?: string): boolean {
+    const store = this.promptLayersStore;
+    if (!store) return false;
+    try {
+      return String(store.getEffectiveSections(chatKey)?.tail ?? '').trim().length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 清零某个 `chatKey` 的尾部轮次计数（会话重建 / 换新时调用）。 */
+  private resetTailTurnForChat(chatKey: string): void {
+    const store = this.promptLayersStore;
+    if (!store) return;
+    try {
+      store.resetTailTurn(chatKey);
+    } catch {
+      // 计数清零失败绝不影响主链路。
+    }
+  }
+
+  /** 通知上层「会话已重建 / 换新」（异常一律吞掉）。 */
+  private notifySessionRebuilt(): void {
+    const handler = this.sessionRebuiltHandler;
+    if (!handler) return;
+    try {
+      handler();
+    } catch {
+      // 回调异常绝不影响会话创建。
+    }
+  }
+
   /**
    * 回合成功提交基线后的 Bookkeeping（**绝不写任何正文**）。
    *
@@ -3496,7 +4209,10 @@ export class AcpChatEngine {
    * 2. 保活计数：本轮真的注入了保活分段 → 清零；否则写入 `nextCount`；
    * 3. 「⚡ 立刻保活」预约：**仅在本方法（即成功提交基线后）才消费**并归零计数器；
    *    取消 / 报错中止路径根本走不到这里，预约因此天然保留到下一轮；
-   * 4. 正常前进（非划卡）解除自动洗白冷却锁；划卡不解锁（避免划卡风暴反复重建）。
+   * 4. 方案 1A：静态尾部为空、仅由 `tail.includeFullPreset` 驱动的完整预设重灌
+   *    同样在本方法消费 `pendingManualTrigger`（重灌已拼进本轮用户消息并成功提交，
+   *    写盘失败路径绝不会走到这里）；
+   * 5. 正常前进（非划卡）解除自动洗白冷却锁；划卡不解锁（避免划卡风暴反复重建）。
    */
   private afterTurnCommitted(
     chatKey: string,
@@ -3506,6 +4222,7 @@ export class AcpChatEngine {
     isSwipeTurn: boolean,
     autoCleanedThisTurn = false,
     forcedKind: AcpKeepAliveOnceKind | null = null,
+    consumeTailManualPending = false,
   ): void {
     try {
       this.lastTurnCompletedAtByChat.set(chatKey, Date.now());
@@ -3524,6 +4241,15 @@ export class AcpChatEngine {
       if (forcedKind) {
         this.forceKeepAliveOnceByChat.delete(chatKey);
         this.incrementalTurnsSinceKeepAliveByChat.set(chatKey, 0);
+      }
+      // 方案 1A：静态尾部为空时，手动预约的消费点后移到「成功提交基线」；
+      // 尾部文本非空的路径已在 `tail-dispatch` 写盘成功后消费（写盘失败绝不丢点击）。
+      if (consumeTailManualPending && this.promptLayersStore) {
+        try {
+          this.promptLayersStore.setPendingManualTrigger(false, chatKey);
+        } catch {
+          // 消费失败绝不影响回合。
+        }
       }
       // 防雪崩冷却锁：本轮**就是**自动换新那一轮时锁必须保留，至少要再成功推进
       // 1 轮正常对话（非划卡）才允许解除，避免特殊预设导致每轮死循环重建。

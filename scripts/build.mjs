@@ -32,6 +32,48 @@ function fail(message) {
   process.exit(1);
 }
 
+/**
+ * 以根目录 package.json#version 为唯一真相源读取插件版本号，并校验非空。
+ */
+function readPackageVersion() {
+  const pkgPath = path.join(ROOT, 'package.json');
+  if (!fs.existsSync(pkgPath)) {
+    fail(`缺少根目录 package.json：${pkgPath}`);
+  }
+  const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  const version = typeof parsed?.version === 'string' ? parsed.version.trim() : '';
+  if (!version) {
+    fail('根目录 package.json 缺少有效的 version 字段。');
+  }
+  return version;
+}
+
+/**
+ * 同步 JSON 清单文件中的 version 字段，仅在值不一致时写回以避免无意义的 mtime 变动。
+ */
+function syncJsonManifestVersion(relativeFile, version) {
+  const absolute = path.join(ROOT, relativeFile);
+  if (!fs.existsSync(absolute)) {
+    fail(`缺少清单文件：${relativeFile}`);
+  }
+  const raw = fs.readFileSync(absolute, 'utf8');
+  const parsed = JSON.parse(raw);
+  if (parsed?.version === version) {
+    return false;
+  }
+  parsed.version = version;
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const next = JSON.stringify(parsed, null, 2).replace(/\n/g, eol) + eol;
+  fs.writeFileSync(absolute, next, 'utf8');
+  log(`同步清单版本：${relativeFile} -> ${version}`);
+  return true;
+}
+
+const PLUGIN_VERSION = readPackageVersion();
+log(`插件版本真相源（package.json）：v${PLUGIN_VERSION}`);
+syncJsonManifestVersion('plugin.json', PLUGIN_VERSION);
+syncJsonManifestVersion('src/st-ui-extension/manifest.json', PLUGIN_VERSION);
+
 /* ------------------------------------------------------------------ *
  * 1. 类型检查
  * ------------------------------------------------------------------ */
@@ -155,6 +197,7 @@ for (const entry of ENTRIES) {
     external: entry.platform === 'node' ? ['node:*'] : [],
     define: {
       'process.env.NODE_ENV': '"production"',
+      __AGY_PLUGIN_VERSION__: JSON.stringify(PLUGIN_VERSION),
     },
   });
 

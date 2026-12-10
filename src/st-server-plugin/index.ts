@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeJsonAtomicSync } from '../shared/atomic-fs.js';
+import { AGY_PLUGIN_VERSION } from '../shared/version.js';
 import {
   BRIDGE_MODEL,
   BRIDGE_V1_PATH,
@@ -57,6 +58,11 @@ import {
   type AcpPromptsResponse,
 } from './acp-prompt-inspector.js';
 import { AcpDiagnosticLog } from './acp-diagnostic-log.js';
+import {
+  AcpPromptLayersStore,
+  createAcpPromptLayersStore,
+} from './acp-prompt-layers-store.js';
+import { syncWorkspaceAgentsMd } from '../acp-driver/index.js';
 import type {
   AgyModelsResponse,
   BridgeEngineMode,
@@ -110,16 +116,16 @@ export const info = {
 };
 
 const PLUGIN_ID = 'antigravity-tavern-plugin';
-const PLUGIN_VERSION = '0.0.1';
+const PLUGIN_VERSION = AGY_PLUGIN_VERSION;
 
 /**
  * 对外暴露的桥接插件版本号（`GET /health` / `GET /ui/acp/status` 与暂停 / 恢复
  * 回执共用，前端「扩展程序」菜单直接展示）。
  *
  * 与内部历史常量 {@link PLUGIN_VERSION} 同值：后者保持原样（既有单测对它零感知），
- * 对外契约单独具名，避免两个用途互相牵制。
+ * 对外契约单独具名，避免两个用途互相牵制；均由构建期从 `package.json#version` 单点注入。
  */
-export const BRIDGE_PLUGIN_VERSION = '0.0.1';
+export const BRIDGE_PLUGIN_VERSION = AGY_PLUGIN_VERSION;
 
 /** Launcher 本机回环代理端点：官方对话标题读写（唯一合法通道）。 */
 const LAUNCHER_CONVERSATION_TITLE_PATH = '/_launcher/conversation-title';
@@ -158,6 +164,7 @@ interface RouterLike {
   use(handler: (req: any, res: any, next: () => void) => void): void;
   get(path: string, handler: (req: any, res: any) => void): void;
   post(path: string, handler: (req: any, res: any) => void): void;
+  put?(path: string, handler: (req: any, res: any) => void): void;
   delete?(path: string, handler: (req: any, res: any) => void): void;
 }
 
@@ -203,6 +210,32 @@ let acpController: AcpModeController | null = null;
 
 /** 本次进程的插件数据目录（`init` 时解析，供模式持久化与懒创建控制器使用）。 */
 let pluginDataDirRef = '';
+
+/**
+ * 三层提示词编排存储单例（安全 / ACP 双模式共享同一实例）。
+ *
+ * - 安全模式：只读 / 只落盘，绝不构造任何 ACP 对象；
+ * - ACP 模式：同一实例注入 `AcpModeController`，运行期联动与持久化完全同源；
+ * - `exit()` 时复位，重跑 `init()` 的进程绝不携带上一轮内存缓存。
+ */
+let promptLayersStoreRef: AcpPromptLayersStore | null = null;
+
+/**
+ * 取当前进程的三层提示词编排存储（懒创建，首次加载自动迁移旧保活）。
+ *
+ * 目录切换（单测重跑 init）时自动重建；同一目录恒复用同一实例。
+ */
+function getPromptLayersStore(): AcpPromptLayersStore {
+  const dir = pluginDataDirRef;
+  if (promptLayersStoreRef && promptLayersStoreRef.getPluginDataDir() === dir) {
+    return promptLayersStoreRef;
+  }
+  promptLayersStoreRef = createAcpPromptLayersStore({
+    pluginDataDir: dir,
+    logger: (level, message) => bridgeLog('prompt-layers[' + level + '] ' + message),
+  });
+  return promptLayersStoreRef;
+}
 
 /**
  * 本地用量账本单例（**安全模式与 ACP 模式共享同一份持久化账本**）。
@@ -510,8 +543,15 @@ function ensureAcpController(): boolean {
       // 兼容预填：缺省从 bridge-config.json 读取（缺省 false = 100% 旧行为）。
       compatAssistantPrefill: resolveCompatAssistantPrefill(pluginDataDirRef),
       // Batch 2：会话保鲜策略与长对话保活配置（缺省 sticky / off = 100% 旧行为）。
+      //
+      // 方案 1A：`acpKeepAlive` 仅作为旧控制中心的兼容回执 / 空尾部兜底保留；
+      // 注入 `promptLayersStore` 后，尾部提醒与完整预设重灌的唯一真相源是
+      // `acp-prompt-layers.json` 的 `tail.mode` / `tail.includeFullPreset`
+      //（旧 `full_preset` 已在存储首次加载时无损迁移）。
       acpSessionPolicy: resolveAcpSessionPolicy(pluginDataDirRef),
       acpKeepAlive: resolveAcpKeepAliveConfig(pluginDataDirRef),
+      // 三层提示词编排：与安全模式 /ui 路由共享同一存储实例（唯一真相源）。
+      promptLayersStore: getPromptLayersStore(),
       diagnosticLog: acpDiagnosticLog,
       // #10：环回 `/v1` 监听器就绪后，ACP 的 `/ui/config` 同样指向它。
       resolveV1Port: (fallbackPort: number) => resolveEffectiveV1Port(fallbackPort),
@@ -1094,6 +1134,47 @@ function sendGateClosed(res: BridgeResponseLike): void {
 
 function bodyOf(req: BridgeRequestLike): Record<string, any> {
   return req.body && typeof req.body === 'object' ? req.body : {};
+}
+
+/**
+ * 把三层存储的结构化错误收敛为「只含码 / 字节数」的安全结构。
+ *
+ * 红线：绝不在错误消息中拼回任何提示词正文。
+ */
+function readPromptLayersStoreError(error: unknown): {
+  code: 'AGENTS_MD_TOO_LARGE' | 'INVALID_CONFIG' | 'PROMPT_LAYERS_PERSIST_FAILED';
+  message: string;
+  agentsBytes: number;
+  maxBytes: number;
+} {
+  const fallback = {
+    code: 'PROMPT_LAYERS_PERSIST_FAILED' as const,
+    message: '提示词编排配置写入失败。',
+    agentsBytes: 0,
+    maxBytes: 24000,
+  };
+  if (!error || typeof error !== 'object') return fallback;
+  const record = error as Record<string, unknown>;
+  const code =
+    record.code === 'AGENTS_MD_TOO_LARGE' || record.code === 'INVALID_CONFIG'
+      ? record.code
+      : null;
+  if (!code) return fallback;
+  const agentsBytes = Number(record.agentsBytes);
+  const maxBytes = Number(record.maxBytes);
+  return {
+    code,
+    message:
+      typeof record.message === 'string' && record.message.length > 0
+        ? record.message.slice(0, 240)
+        : code === 'AGENTS_MD_TOO_LARGE'
+          ? 'AGENTS.md 超出上限。'
+          : '提示词配置结构无效。',
+    agentsBytes:
+      Number.isFinite(agentsBytes) && agentsBytes > 0 ? Math.trunc(agentsBytes) : 0,
+    maxBytes:
+      Number.isFinite(maxBytes) && maxBytes > 0 ? Math.trunc(maxBytes) : 24000,
+  };
 }
 
 /**
@@ -4877,6 +4958,19 @@ export async function init(router: RouterLike): Promise<void> {
       // 安全模式：没有 ACP 引擎，只落盘（下次进入 ACP 模式即生效）。
       // 回执字段与 ACP 模式完全一致：始终返回完整当前生效偏好。
       const patch = validated.patch;
+      // 旧控制中心的 `acpKeepAlive` 显式变更同样同步进三层尾部：下次进入
+      // ACP 模式时「融合既有长对话预设保活」立即生效，绝不丢用户配置。
+      //
+      // 方案 1A：`full_preset` → `tail.mode = 'interval'` +
+      // `tail.includeFullPreset = true`；`off` → `tail.mode = 'off'` +
+      // `tail.includeFullPreset = false`。旧配置只负责驱动这唯一一份真相源。
+      if (patch.acpKeepAlive) {
+        try {
+          getPromptLayersStore().syncLegacyKeepAlive(patch.acpKeepAlive);
+        } catch {
+          bridgeLog('prompt layers legacy keepalive sync failed');
+        }
+      }
       sendJson(res, 200, {
         ok: true,
         compatAssistantPrefill:
@@ -4899,7 +4993,9 @@ export async function init(router: RouterLike): Promise<void> {
    * 3. 非 ACP 模式（无引擎）→ HTTP 409 `acp_unavailable`，绝不假性放行；
    * 4. 校验失败（`custom` 模式下自定义文本为空）→ HTTP 400
    *    `keepalive_custom_text_empty`；
-   * 5. 成功 → 立刻广播状态并回 `{ ok, pending, effectiveKind, chatKey, engineMode }`。
+   * 5. 成功 → 立刻广播状态并回 `{ ok, pending, effectiveKind, chatKey, engineMode }`；
+   * 6. 方案 1A：控制器同步把 `promptLayers.tail` 的 `pendingManualTrigger` 置位，
+   *    下一轮由 tail 触发状态机统一裁决（静态尾部投递 / `includeFullPreset` 重灌）。
    *
    * 红线：预约只影响**下一次人类真实触发**的发送，绝不后台静默发送任何消息，
    * 也绝不落盘。
@@ -4919,6 +5015,201 @@ export async function init(router: RouterLike): Promise<void> {
         return;
       }
       acpController!.handleKeepAliveNow(
+        req as BridgeRequestLike,
+        res as BridgeResponseLike,
+      );
+    }),
+  );
+
+  /**
+   * GET /ui/acp/prompt-layers：三层提示词编排配置 + 编译体积 + 状态标记。
+   *
+   * 安全口径与其它只读 `/ui/*` 完全一致（局域网 / 手机端可用）：
+   * - ACP 模式：直接交给控制器（与运行期会话管理器同一真相源）；
+   * - 安全模式：只读磁盘配置（下次进入 ACP 模式即生效），绝不构造任何 ACP 对象。
+   *
+   * 响应严格符合 `AcpPromptLayersApiPayload`，**绝不包含任何密钥**。
+   */
+  router.get(
+    '/ui/acp/st-chats',
+    guard(async (req, res) => {
+      setNoStore(res);
+      if (isAcpBranchActive()) {
+        acpController!.handleGetStChats(
+          req as BridgeRequestLike,
+          res as BridgeResponseLike,
+        );
+        return;
+      }
+      res.status(200).json({ ok: true, chats: [] });
+    }),
+  );
+
+  router.get(
+    '/ui/acp/prompt-layers',
+    guard(async (req, res) => {
+      setNoStore(res);
+      if (isAcpBranchActive()) {
+        acpController!.handleGetPromptLayers(
+          req as BridgeRequestLike,
+          res as BridgeResponseLike,
+        );
+        return;
+      }
+      const store = getPromptLayersStore();
+      sendJson(
+        res,
+        200,
+        store.buildApiPayload({ systemPromptNeedsSessionRefresh: false }),
+      );
+    }),
+  );
+
+  /**
+   * PUT /ui/acp/prompt-layers：保存三层配置并立即联动运行期。
+   *
+   * - ACP 模式：控制器负责「持久化 → 同步 AGENTS.md → 更新 systemPrompt → 标记刷新」；
+   * - 安全模式：只落盘 + 同步 `<pluginDataDir>/acp-workspace/AGENTS.md`（无 ACP 会话）；
+   * - 写接口统一同源 CSRF 保护（与 /ui/acp/preferences 同口径）；
+   * - `AGENTS.md` 超 24,000 B → HTTP 400 `AGENTS_MD_TOO_LARGE`（绝不含正文）。
+   */
+  const handlePromptLayersSave = guard(async (req, res) => {
+    if (rejectCrossSite(req, res)) return;
+    setNoStore(res);
+    if (isAcpBranchActive()) {
+      acpController!.handleSetPromptLayers(
+        req as BridgeRequestLike,
+        res as BridgeResponseLike,
+      );
+      return;
+    }
+    const store = getPromptLayersStore();
+    const body = bodyOf(req as BridgeRequestLike);
+    const input =
+      body &&
+      typeof body === 'object' &&
+      !Array.isArray(body) &&
+      Object.prototype.hasOwnProperty.call(body, 'config')
+        ? (body as Record<string, unknown>).config
+        : body;
+    try {
+      store.save(input);
+    } catch (error) {
+      const described = readPromptLayersStoreError(error);
+      if (described.code === 'AGENTS_MD_TOO_LARGE') {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'AGENTS_MD_TOO_LARGE',
+          message: described.message,
+          agentsBytes: described.agentsBytes,
+          maxBytes: described.maxBytes,
+        });
+        return;
+      }
+      if (described.code === 'INVALID_CONFIG') {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'INVALID_CONFIG',
+          message: described.message,
+        });
+        return;
+      }
+      bridgeLog('prompt layers persist failed');
+      sendJson(res, 500, {
+        ok: false,
+        error: 'PROMPT_LAYERS_PERSIST_FAILED',
+        message: '提示词编排配置写入失败。',
+      });
+      return;
+    }
+    try {
+      // 安全模式没有 ACP 会话，但工作区 AGENTS.md 必须立即与配置同步。
+      syncWorkspaceAgentsMd(store.getWorkspaceDir(), store.getEffectiveSections().agents);
+    } catch (error) {
+      const code =
+        error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+          ? String((error as { code: string }).code).slice(0, 64)
+          : 'UNKNOWN';
+      bridgeLog('prompt layers agents.md sync failed code=' + code);
+    }
+    sendJson(res, 200, {
+      ok: true,
+      ...store.buildApiPayload({ systemPromptNeedsSessionRefresh: false }),
+    });
+  });
+
+  // 真实 Express 提供 `put`：标准 PUT + 兼容 POST 别名；
+  // 精简测试路由（仅 get/post）缺少 `put` 时，额外挂一条 USE 兜底，
+  // 保证 PUT 契约在任何最小 Router 形状下都可用。
+  if (typeof router.put === 'function') {
+    router.put('/ui/acp/prompt-layers', handlePromptLayersSave);
+    router.post('/ui/acp/prompt-layers', handlePromptLayersSave);
+  } else {
+    router.post('/ui/acp/prompt-layers', handlePromptLayersSave);
+    router.use((req: any, res: any, next?: () => void) => {
+      const method = String(req?.method ?? 'GET').toUpperCase();
+      const rawUrl = String(req?.path ?? req?.url ?? '');
+      const rawPath = (rawUrl.split('?')[0] ?? '').trim();
+      const pathname = rawPath.replace(/^\/api\/plugins\/[^/]+/, '') || '/';
+      if (method === 'PUT' && pathname === '/ui/acp/prompt-layers') {
+        handlePromptLayersSave(req, res);
+        return;
+      }
+      if (typeof next === 'function') next();
+    });
+  }
+
+  /**
+   * POST /ui/acp/prompt-layers/trigger-tail：预约「下一轮立刻投递尾部提醒」。
+   *
+   * 纯内存一次性标记：只影响下一次**人类真实触发**的发送，绝不后台静默发送。
+   * 非 ACP 模式（无引擎消费）→ HTTP 409 `acp_unavailable`，绝不假性放行。
+   */
+  router.post(
+    '/ui/acp/prompt-layers/trigger-tail',
+    guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
+      setNoStore(res);
+      if (!isAcpBranchActive()) {
+        sendJson(res, 409, {
+          ok: false,
+          engineMode: activeMode,
+          error: 'acp_unavailable',
+          message: '当前未运行 ACP 引擎，暂不支持触发尾部提醒。',
+        });
+        return;
+      }
+      acpController!.handleTriggerTail(
+        req as BridgeRequestLike,
+        res as BridgeResponseLike,
+      );
+    }),
+  );
+
+  /**
+   * POST /ui/acp/prompt-layers/chat-override：开启 / 重置单个酒馆对话的专属提示词。
+   *
+   * - ACP 模式：交给控制器（真实落盘 + 按需联动 `AGENTS.md` 与 systemPrompt）；
+   * - 非 ACP 模式（没有运行中的引擎与活跃会话）→ HTTP 409 `acp_unavailable`，
+   *   绝不假性放行造成「页面显示已定制、实际不生效」的错觉。
+   *
+   * 响应体只含结构化配置与体积统计，**绝不含任何提示词正文**。
+   */
+  router.post(
+    '/ui/acp/prompt-layers/chat-override',
+    guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
+      setNoStore(res);
+      if (!isAcpBranchActive()) {
+        sendJson(res, 409, {
+          ok: false,
+          engineMode: activeMode,
+          error: 'acp_unavailable',
+          message: '当前未运行 ACP 引擎，暂不支持对话专属提示词。',
+        });
+        return;
+      }
+      acpController!.handlePromptLayersChatOverride(
         req as BridgeRequestLike,
         res as BridgeResponseLike,
       );
@@ -6151,6 +6442,8 @@ export async function exit(): Promise<void> {
   coordinator = null;
   bridgeSecretId = '';
   pluginDataDirRef = '';
+  // 三层提示词编排存储复位：下一轮 init() 重新从磁盘加载（绝不继承旧缓存）。
+  promptLayersStoreRef = null;
   activeMode = 'safe';
   // 暂停态复位：同一进程内重跑 init() 的下一轮绝不继承上一轮的暂停状态。
   bridgePaused = false;

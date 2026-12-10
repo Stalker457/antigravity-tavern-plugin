@@ -1567,4 +1567,42 @@ export interface AcpDiagnosticDebugToggleResponse {
   error?: string;
 }
 
+/* ------------------------------------------------------------------ *
+ * ACP 三层提示词编排（共享核心引擎：类型与常量的统一出口）
+ *
+ * 具体编译 / 解析 / 规范化纯函数位于 `./prompt-layers.ts`，前后端均可直接
+ * 从本文件导入相关类型与常量，避免出现两套重复契约。
+ * ------------------------------------------------------------------ */
+
+export {
+  AGENTS_MD_MAX_BYTES,
+  TAIL_INTERVAL_DEFAULT,
+  TAIL_INTERVAL_MAX,
+  TAIL_INTERVAL_MIN,
+} from './prompt-layers.js';
+
+export type {
+  AcpPromptLayersApiPayload,
+  AcpPromptLayersChatOverride,
+  AcpPromptLayersChatOverrideRequest,
+  AcpPromptLayersChatScopeOption,
+  AcpPromptLayersCompiledInfo,
+  AcpPromptLayersConfig,
+  AcpPromptLayersRawInputs,
+  PromptHeadParseResult,
+  PromptLayerItem,
+  PromptLayerSection,
+  PromptLayersCompiledSections,
+  PromptLayersScope,
+  PromptLayersValidationResult,
+  PromptTailParseResult,
+  RawPassthroughBlock,
+  RawUnrecognizedInfo,
+  SaveAcpPromptLayersRequest,
+  TailPromptRef,
+  TailRefSource,
+  TailRefStyle,
+  TailTriggerMode,
+} from './prompt-layers.js';
+
 

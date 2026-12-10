@@ -27,6 +27,7 @@ import {
   normalizeAcpKeepAliveConfig,
   normalizeAcpLogsClearResponse,
   normalizeAcpLogsResponse,
+  normalizeAcpPromptLayersPayload,
   normalizeAcpSessionPolicy,
   resolveAuthStatusAuthenticated,
   type AcpAuthFlowState,
@@ -54,6 +55,33 @@ import {
   type LanAccessUpdateResponse,
   type RestartServiceResponse,
 } from './bridge-client.js';
+import {
+  AGENTS_MD_MAX_BYTES,
+  TAIL_INTERVAL_DEFAULT,
+  TAIL_INTERVAL_MAX,
+  TAIL_INTERVAL_MIN,
+  applyRawEdits,
+  compileHeadItems,
+  createEmptyPromptLayersConfig,
+  detectRawUnrecognized,
+  discardRawPassthrough,
+  formatTailAnchorLine,
+  getEffectiveCompiled,
+  utf8ByteLength,
+  validatePromptLayersConfig,
+} from '../shared/prompt-layers.js';
+import type {
+  AcpPromptLayersApiPayload,
+  AcpPromptLayersChatScopeOption,
+  AcpPromptLayersConfig,
+  PromptLayersCompiledSections,
+  PromptLayerItem,
+  PromptLayerSection,
+  PromptLayersScope,
+  TailPromptRef,
+  TailRefSource,
+  TailTriggerMode,
+} from '../shared/prompt-layers.js';
 import { ACP_MODE_NOTICE_TEXT, ENGINE_MODE_CONFIRM_NOTICE_TEXT } from './ui-lock.js';
 import { beginCopyText } from './clipboard.js';
 
@@ -71,7 +99,7 @@ export const CONSOLE_TOGGLE_BUTTON_ID = 'agy-console-toggle-btn';
 export const CONSOLE_TOGGLE_BUTTON_TEXT = '控制台';
 /** 外部状态栏「控制台」按钮 tooltip。 */
 export const CONSOLE_TOGGLE_BUTTON_TOOLTIP =
-  '打开「用量与控制台」（用量统计 / 调用明细 / 控制中心 / 诊断日志）';
+  '打开「用量与控制台」（用量统计 / 调用明细 / 控制中心 / 提示词编排 / 诊断日志）';
 /** 外部状态栏上下文百分比胶囊 ID。 */
 export const ACP_CONTEXT_BADGE_ID = 'agy-acp-context-badge';
 
@@ -82,14 +110,15 @@ export const CONSOLE_CLOSE_BUTTON_TEXT = '×';
 /** 关闭按钮 tooltip。 */
 export const CONSOLE_CLOSE_BUTTON_TOOLTIP = '关闭「用量与控制台」';
 
-/** 4 个 Tab 的标识。 */
-export type ConsoleTab = 'usage' | 'details' | 'control' | 'logs';
+/** 5 个 Tab 的标识（第 5 个「提示词编排」排在控制中心与诊断日志之间）。 */
+export type ConsoleTab = 'usage' | 'details' | 'control' | 'prompts' | 'logs';
 
 /** Tab 文案表（顺序即导航栏渲染顺序）。 */
 export const CONSOLE_TAB_LABELS = {
   usage: '用量统计',
   details: '调用明细',
   control: '控制中心',
+  prompts: '提示词编排',
   logs: '诊断日志',
 } as const;
 
@@ -256,21 +285,22 @@ export const CONSOLE_SESSION_POLICY_LABELS: ReadonlyArray<{
   { value: 'auto_clean', label: '大改自动洗白' },
   { value: 'stateless', label: '每轮无状态（实验）' },
 ]);
-/** 三档各自的简明说明（切换后随档位更新，零方位词）。 */
+/** 三档各自的简明说明（切换后随档位更新，全部大白话、零方位词、零黑话）。 */
 export const CONSOLE_SESSION_POLICY_DESCRIPTIONS: Readonly<
   Record<AcpSessionPolicy, string>
 > = Object.freeze({
-  sticky: '保持 1:1 有状态增量，仅在检测到明显分歧时温和提醒换新，绝不自动换新。',
+  sticky:
+    '同一个聊天一直续写，最省额度、响应最快。如果你大改或删掉了较早的楼层，只会温和提醒你手动点「换新会话」，不会擅自重开。',
   auto_clean:
-    '平时同样走有状态增量，仅在命中实质脏改时于下一轮发送前自动重建成全新会话。',
+    '平时照常续写；一旦你大改角色卡、预设或删改较早楼层，下一轮发消息前会自动重开干净会话，省去手动点换新。',
   stateless:
-    '每轮都新建会话并全量发送，放弃前缀缓存；耗额与首字延迟都会明显上升。',
+    '每发一条消息都重开新会话并把全部历史重新发一遍，彻底避免记忆错乱，但无法复用缓存，额度消耗和等待时间会明显增加。',
 });
 /** 会话保鲜分段按钮的 data-agy-action。 */
 export const CONSOLE_SESSION_POLICY_ACTION = 'set-session-policy';
 /** 「每轮无状态（实验）」的 5 秒原地二次确认警示文案。 */
 export const CONSOLE_STATELESS_CONFIRM_TEXT =
-  '开启后每轮都会新建会话并全量发送，将放弃前缀缓存、显著增加配额消耗与首字延迟，且高频新建会话存在风控风险。5 秒内再次点击确认开启';
+  '开启后每条消息都会重开新会话并重发全部历史，会显著增加额度消耗和等待时间，高频新建会话也有风控风险。5 秒内再点一次确认开启';
 /** 二次确认窗口（毫秒，与既有原位二次点击确认一致）。 */
 export const CONSOLE_STATELESS_CONFIRM_WINDOW_MS = 5_000;
 /** 会话保鲜策略保存失败提示。 */
@@ -398,6 +428,343 @@ export function pickKeepAliveNowErrorText(
   }
   return fallback;
 }
+
+/* ------------------------------------------------------------------ *
+ * 第 5 页签「提示词编排」文案、动作与交互常量
+ *（用户可见文案全部零方位词、零原生确认框、零技术黑话）
+ * ------------------------------------------------------------------ */
+
+/** 提示词编排 Tab 根节点 ID。 */
+export const CONSOLE_PROMPTS_ROOT_ID = 'agy-console-prompt-layers';
+/** 提示词编排弹窗遮罩层 ID（添加 / 编辑条目 + Raw 未保存确认共用）。 */
+export const CONSOLE_PROMPTS_OVERLAY_ID = 'agy-console-prompt-overlay';
+/** 「ⓘ」气泡根节点 ID（三区共用同一枚气泡）。 */
+export const CONSOLE_PROMPTS_INFO_POPOVER_ID = 'agy-console-prompt-info-popover';
+/** 添加 / 编辑弹窗两个输入框的固定 ID（重绘后聚焦用）。 */
+export const CONSOLE_PROMPTS_DIALOG_NAME_ID = 'agy-console-prompt-dialog-name';
+export const CONSOLE_PROMPTS_DIALOG_CONTENT_ID = 'agy-console-prompt-dialog-content';
+
+/** 二级视图文案（顺序即渲染顺序）。 */
+export const CONSOLE_PROMPTS_VIEW_LABELS = {
+  blocks: '提示词编辑器',
+  raw: 'Raw',
+} as const;
+
+/** 二级视图标识。 */
+export type ConsolePromptsView = keyof typeof CONSOLE_PROMPTS_VIEW_LABELS;
+
+/** 三区标题。 */
+export const CONSOLE_PROMPTS_SECTION_TITLES: Readonly<
+  Record<PromptLayerSection, string>
+> = Object.freeze({
+  agents: 'AGENTS.md',
+  systemPrompt: 'systemPrompt',
+  tail: '尾部提醒',
+});
+
+/** 三区徽章文案。 */
+export const CONSOLE_PROMPTS_SECTION_BADGES: Readonly<
+  Record<PromptLayerSection, string>
+> = Object.freeze({
+  agents: '最高优先级',
+  systemPrompt: '系统层',
+  tail: '回复前敲黑板',
+});
+
+/** 三区说明文案（通俗玩家大白话、讲清用途 / 生效时机 / 缓存影响）。 */
+export const CONSOLE_PROMPTS_INFO_DOCS: Readonly<
+  Record<PromptLayerSection, readonly string[]>
+> = Object.freeze({
+  agents: Object.freeze([
+    '放最看重的核心铁律和绝对禁忌（如人称、雷点、别提没选的选项），每轮都在最前面生效，上限约 24 KB，留空不生效。',
+    '注意：改完下一轮立刻生效，但会打断当前对话的缓存（下一轮会重算一次额度）。建议放定型规则、改完再开聊，长对话中途尽量一次性改完，别反复微调。',
+  ]),
+  systemPrompt: Object.freeze([
+    '放较长的常驻写作总纲、文风要求或整体规范，适合装 AGENTS 里放不下的长规则，同样长期置顶、不占聊天历史。',
+    '注意：修改后不会立刻影响当前对话（也不破缓存）；需点「换新会话生效」（等同状态栏的「换新会话」，不删酒馆聊天记录）或开新聊天才会生效，换新后下一轮会重算一次缓存。',
+  ]),
+  tail: Object.freeze([
+    '在 AI 动笔回复前的最后一刻再提醒一次，用来防走神、拉回节奏或纠正格式；点头部规则的「↗ 引用」可一键挂到这里。',
+    '因为挂在对话最末尾，随时修改或开关都不会破坏前面长历史的缓存，最适合对话中途临时加规则或纠偏；建议设成「隔几轮」或需要时点「⚡ 下轮触发」。',
+  ]),
+});
+
+/**
+ * 无边框「ⓘ」图标的静态矢量标记（14×14，viewBox 16×16）。
+ *
+ * 红线：静态固定图标才允许写进 innerHTML，绝不含任何动态数据。
+ */
+export const CONSOLE_PROMPTS_INFO_ICON_SVG =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" ' +
+  'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<circle cx="8" cy="8" r="6.25" /><path d="M8 7.25v3.5" />' +
+  '<circle cx="8" cy="4.75" r="0.65" fill="currentColor" stroke="none" /></svg>';
+
+/** 悬停自动弹出气泡的延迟（与原型逐毫秒一致）。 */
+export const CONSOLE_PROMPTS_INFO_HOVER_OPEN_MS = 480;
+/** 移出后收起气泡的延迟（与原型逐毫秒一致）。 */
+export const CONSOLE_PROMPTS_INFO_HOVER_CLOSE_MS = 180;
+
+/** 「+ 添加」按钮文案。 */
+export const CONSOLE_PROMPTS_ADD_TEXT = '+ 添加';
+/** 「↻ 换新会话生效」按钮文案（与状态栏「换新会话」名称统一）。 */
+export const CONSOLE_PROMPTS_REFRESH_SESSION_TEXT = '↻ 换新会话生效';
+/** 「⚡ 下轮触发」按钮文案。 */
+export const CONSOLE_PROMPTS_TRIGGER_TEXT = '⚡ 下轮触发';
+/** 「⚡ 下轮触发」请求进行中的禁用态文案。 */
+export const CONSOLE_PROMPTS_TRIGGER_BUSY_TEXT = '预约中…';
+/** 已预约下轮触发的按钮文案。 */
+export const CONSOLE_PROMPTS_TRIGGER_PENDING_TEXT = '✓ 已预约下轮';
+/** 已预约下轮触发的按钮悬停提示。 */
+export const CONSOLE_PROMPTS_TRIGGER_CANCEL_TITLE = '再次点击可取消预约';
+/** 已预约下轮触发的轻提示文案。 */
+export const CONSOLE_PROMPTS_TRIGGER_PENDING_NOTICE = '已预约下轮触发';
+/** 取消下轮触发的轻提示文案。 */
+export const CONSOLE_PROMPTS_TRIGGER_CANCELLED_NOTICE = '已取消下轮触发';
+/** 预约下轮触发失败文案。 */
+export const CONSOLE_PROMPTS_TRIGGER_FAILED_TEXT = '预约下轮触发失败，请稍后重试';
+/** 取消下轮触发失败文案。 */
+export const CONSOLE_PROMPTS_TRIGGER_CANCEL_FAILED_TEXT = '取消预约失败，请稍后重试';
+export const CONSOLE_PROMPTS_TRIGGER_EMPTY_TEXT =
+  '当前尾部没有可发送的内容，请先添加条目、勾选引用或开启完整预设重灌后再预约';
+export const CONSOLE_PROMPTS_PASSTHROUGH_CONFIRM_TITLE = '将清理本区未识别内容';
+export const CONSOLE_PROMPTS_PASSTHROUGH_CONFIRM_CANCEL_TEXT = '取消';
+export const CONSOLE_PROMPTS_PASSTHROUGH_CONFIRM_JUMP_TEXT = '去 Raw 检查';
+export const CONSOLE_PROMPTS_PASSTHROUGH_CONFIRM_OK_TEXT = '确认并清理';
+
+/** 尾部提醒「同时重灌酒馆完整预设」开关行标题。 */
+export const CONSOLE_PROMPTS_FULL_PRESET_TITLE = '同时重灌酒馆完整预设';
+/** 关闭态副文案：只发送这里编排的尾部提醒条目。 */
+export const CONSOLE_PROMPTS_FULL_PRESET_OFF_TEXT =
+  '关闭：仅发送这里编排的尾部提醒条目（更省额度）。';
+/** 开启态副文案：每次触发顺带重发当前角色卡与完整预设。 */
+export const CONSOLE_PROMPTS_FULL_PRESET_ON_TEXT =
+  '已开启：每次触发尾部提醒时，顺带把酒馆当前角色卡与完整预设重发一遍，防长对话失忆。';
+
+/** 尾部触发模式（顺序即渲染顺序）。 */
+export const CONSOLE_PROMPTS_TAIL_MODE_LABELS: ReadonlyArray<{
+  value: TailTriggerMode;
+  label: string;
+}> = Object.freeze([
+  { value: 'off', label: '关闭' },
+  { value: 'every', label: '每轮' },
+  { value: 'interval', label: '隔 N 轮' },
+  { value: 'manual', label: '仅手动' },
+]);
+
+/** 间隔输入框后缀与 aria-label。 */
+export const CONSOLE_PROMPTS_INTERVAL_UNIT_TEXT = '轮';
+export const CONSOLE_PROMPTS_INTERVAL_ARIA = '每隔多少轮提醒一次';
+
+/** 一键引用按钮的两种文案。 */
+export const CONSOLE_PROMPTS_REF_TEXT = '↗ 引用';
+export const CONSOLE_PROMPTS_REF_ACTIVE_TEXT = '✓ 已引用';
+/** 移除引用按钮的 tooltip。 */
+export const CONSOLE_PROMPTS_REF_REMOVE_TITLE = '移除引用';
+/** 引用样式切换按钮的两种文案。 */
+export const CONSOLE_PROMPTS_REF_ANCHOR_TEXT = '锚点';
+export const CONSOLE_PROMPTS_REF_FULL_TEXT = '全文';
+/** 尾部两个子块的标题。 */
+export const CONSOLE_PROMPTS_REF_BLOCK_TITLE = '头部引用';
+export const CONSOLE_PROMPTS_OWN_BLOCK_TITLE = '独立条目';
+
+/** 统一空态文案（极简，不追加任何括号解释）。 */
+export const CONSOLE_PROMPTS_EMPTY_ITEMS_TEXT = '暂无条目';
+export const CONSOLE_PROMPTS_EMPTY_CONTENT_TEXT = '暂无内容';
+export const CONSOLE_PROMPTS_EMPTY_REFS_TEXT = '无引用';
+/** 引用卡上「来源条目已停用」的标灰提示。 */
+export const CONSOLE_PROMPTS_DISABLED_TEXT = '已停用';
+/** 未命名条目的兜底展示文案。 */
+export const CONSOLE_PROMPTS_UNTITLED_TEXT = '未命名';
+
+/** 条目卡片上的操作文案。 */
+export const CONSOLE_PROMPTS_EDIT_TEXT = '编辑';
+export const CONSOLE_PROMPTS_DELETE_TEXT = '删';
+export const CONSOLE_PROMPTS_MOVE_UP_TEXT = '↑';
+export const CONSOLE_PROMPTS_MOVE_DOWN_TEXT = '↓';
+/** 删除成功提示前缀。 */
+export const CONSOLE_PROMPTS_DELETED_PREFIX = '已删除：';
+
+/** Raw 视图三种状态文案。 */
+export const CONSOLE_PROMPTS_RAW_STATUS_READONLY_TEXT = '实时预览';
+export const CONSOLE_PROMPTS_RAW_STATUS_FREE_TEXT = '自由编辑';
+export const CONSOLE_PROMPTS_RAW_STATUS_DIRTY_TEXT = '自由编辑 · 未保存';
+/** Raw 自由编辑的两个入口文案。 */
+export const CONSOLE_PROMPTS_RAW_ENTER_TEXT = '进入自由编辑';
+export const CONSOLE_PROMPTS_RAW_EXIT_TEXT = '退出自由编辑';
+/** 保存 Raw 按钮的两种文案。 */
+export const CONSOLE_PROMPTS_RAW_SAVE_TEXT = '保存 Raw';
+export const CONSOLE_PROMPTS_RAW_SAVE_BUSY_TEXT = '保存中…';
+/** Raw 保存成功提示。 */
+export const CONSOLE_PROMPTS_RAW_SAVED_TEXT = '已保存并同步到提示词编辑器';
+/** 实时未识别徽章文案（与原型逐字一致）。 */
+export const CONSOLE_PROMPTS_RAW_UNRECOGNIZED_TEXT =
+  '存在编辑器无法识别的内容，将原样发给模型';
+/** 「查看内置保护规则」按钮文案。 */
+export const CONSOLE_PROMPTS_GUARD_TOGGLE_TEXT = '查看内置保护规则';
+/** 服务端未下发护栏文本时的只读兜底（与内置 3 行禁工具护栏逐字一致）。 */
+export const CONSOLE_PROMPTS_GUARD_FALLBACK_TEXT = [
+  '当前会话处于纯文本叙事模式，请遵守以下约定：',
+  '1. 只输出叙事正文，不要调用任何文件、终端、命令、网络或外部工具；',
+  '2. 不要请求工具授权，也不要在回复里描述工具调用的过程；',
+  '3. 如果你已经开始工具调用，请立即中止并改为纯文本继续回复。',
+].join(String.fromCharCode(10));
+
+/** 未识别内容提示条的两个按钮文案。 */
+export const CONSOLE_PROMPTS_JUMP_RAW_TEXT = '去 Raw 检查';
+export const CONSOLE_PROMPTS_DISCARD_TEXT = '丢弃未识别内容';
+/** 「丢弃未识别内容」原地二次确认的武装态文案。 */
+export const CONSOLE_PROMPTS_DISCARD_ARMED_TEXT = '确认丢弃？';
+/** 丢弃成功提示。 */
+export const CONSOLE_PROMPTS_DISCARD_DONE_TEXT =
+  '已清除未识别片段，恢复仅按编辑器条目发送';
+/** 原地二次确认窗口（毫秒，与既有二次点击确认一致）。 */
+export const CONSOLE_PROMPTS_DISCARD_WINDOW_MS = 5_000;
+
+/* ------------------------------------------------------------------ *
+ * 会话作用域（全局默认 / 单个酒馆对话）文案与常量
+ *
+ * 红线：全部零方位词、零原生确认框；「恢复跟随全局」与既有「丢弃未识别内容」
+ * 共用同一套 5 秒原地二次点击确认机制。
+ * ------------------------------------------------------------------ */
+
+/** 会话切换下拉框的固定 ID（单测 / 外部样式定位用）。 */
+export const CONSOLE_PROMPTS_SCOPE_SELECT_ID = 'agy-console-prompt-scope-select';
+/** 下拉框第 1 项：全局默认。 */
+export const CONSOLE_PROMPTS_SCOPE_GLOBAL_LABEL = '全局默认（全部对话共用）';
+/** 跟随全局态状态条标题。 */
+export const CONSOLE_PROMPTS_SCOPE_FOLLOW_TEXT = '当前对话跟随全局默认';
+/** 跟随全局态状态条说明。 */
+export const CONSOLE_PROMPTS_SCOPE_FOLLOW_DESC =
+  '正在沿用全局默认提示词，也可以为此对话单独定制一套互不影响的规则。';
+/** 已定制态状态条标题。 */
+export const CONSOLE_PROMPTS_SCOPE_CUSTOM_TEXT = '已为此对话单独定制';
+/** 已定制态状态条说明。 */
+export const CONSOLE_PROMPTS_SCOPE_CUSTOM_DESC =
+  '修改仅对当前选中的对话生效，不影响全局默认与其他对话。';
+/** 「从全局复制并定制」按钮文案。 */
+export const CONSOLE_PROMPTS_SCOPE_COPY_GLOBAL_TEXT = '从全局复制并定制';
+/** 「从空白开始定制」按钮文案。 */
+export const CONSOLE_PROMPTS_SCOPE_START_EMPTY_TEXT = '从空白开始定制';
+/** 「编辑全局默认」按钮文案。 */
+export const CONSOLE_PROMPTS_SCOPE_EDIT_GLOBAL_TEXT = '编辑全局默认';
+/** 「恢复跟随全局」按钮文案。 */
+export const CONSOLE_PROMPTS_SCOPE_RESET_TEXT = '恢复跟随全局';
+/** 「恢复跟随全局」原地二次点击确认的武装态文案。 */
+export const CONSOLE_PROMPTS_SCOPE_RESET_ARMED_TEXT = '再次点击确认恢复';
+/** 下拉框 / 状态条上的「已定制」标记。 */
+export const CONSOLE_PROMPTS_SCOPE_CUSTOM_BADGE = '★ 已定制';
+/** 下拉框当前对话选项的前缀。 */
+export const CONSOLE_PROMPTS_SCOPE_ACTIVE_PREFIX = '当前 · ';
+/** 下拉框无障碍标签（零方位词）。 */
+export const CONSOLE_PROMPTS_SCOPE_SELECT_ARIA = '选择提示词生效的对话';
+/** 服务端未给出标题时的「当前对话」兜底展示名。 */
+export const CONSOLE_PROMPTS_SCOPE_ACTIVE_FALLBACK_LABEL = '当前对话';
+/** 服务端未给出标题时的「已选对话」兜底展示名（非当前打开的酒馆对话）。 */
+export const CONSOLE_PROMPTS_SCOPE_PICKED_FALLBACK_LABEL = '已选对话';
+/** 开启单独定制成功提示。 */
+export const CONSOLE_PROMPTS_SCOPE_ENABLED_NOTICE = '已为此对话开启单独定制';
+/** 恢复跟随全局成功提示。 */
+export const CONSOLE_PROMPTS_SCOPE_RESET_NOTICE = '已恢复跟随全局默认';
+/** 开启 / 恢复单独定制的失败兜底文案。 */
+export const CONSOLE_PROMPTS_SCOPE_FAILED_TEXT = '切换对话定制失败，请稍后重试';
+
+/** 未识别内容提示条文案（数字一律千分位，零正文泄漏）。 */
+export function formatPromptRawBannerText(
+  strayCount: number,
+  unrecognizedBytes: number,
+): string {
+  const count =
+    Number.isFinite(strayCount) && strayCount > 0 ? Math.trunc(strayCount) : 0;
+  const bytes =
+    Number.isFinite(unrecognizedBytes) && unrecognizedBytes > 0
+      ? Math.trunc(unrecognizedBytes)
+      : 0;
+  return (
+    '存在编辑器未能识别的提示词（' +
+    count.toLocaleString('en-US') +
+    ' 处 · ' +
+    bytes.toLocaleString('en-US') +
+    ' B），将按 Raw 原样发给模型'
+  );
+}
+
+/** 添加 / 编辑弹窗文案。 */
+export const CONSOLE_PROMPTS_DIALOG_ADD_TITLE = '添加条目';
+export const CONSOLE_PROMPTS_DIALOG_EDIT_TITLE = '编辑条目';
+export const CONSOLE_PROMPTS_NAME_PLACEHOLDER = '条目标题';
+export const CONSOLE_PROMPTS_CONTENT_PLACEHOLDER = '提示词正文…';
+export const CONSOLE_PROMPTS_DIALOG_CANCEL_TEXT = '取消';
+export const CONSOLE_PROMPTS_DIALOG_SAVE_TEXT = '保存';
+/** 标题 / 正文缺失时的就地提示。 */
+export const CONSOLE_PROMPTS_REQUIRED_TEXT = '标题和正文都要填写';
+/** AGENTS.md 超限时就地拦阻文案。 */
+export const CONSOLE_PROMPTS_TOO_LARGE_TEXT =
+  'AGENTS.md 超出 24,000 B 上限，请精简后再保存';
+
+/** 通用保存 / 读取状态文案。 */
+export const CONSOLE_PROMPTS_SAVING_TEXT = '正在保存…';
+export const CONSOLE_PROMPTS_SAVE_FAILED_TEXT = '提示词保存失败，请稍后重试';
+export const CONSOLE_PROMPTS_LOADING_TEXT = '正在读取提示词编排…';
+export const CONSOLE_PROMPTS_LOAD_FAILED_TEXT = '提示词编排读取失败，请稍后重试';
+export const CONSOLE_PROMPTS_RETRY_TEXT = '重试';
+
+/** 「↻ 刷新会话生效」请求进行中的按钮文案。 */
+export const CONSOLE_PROMPTS_SESSION_REFRESHING_TEXT = '刷新中…';
+/** 刷新会话生效的成功 / 失败提示。 */
+export const CONSOLE_PROMPTS_SESSION_REFRESHED_TEXT =
+  '已刷新会话，新 systemPrompt 已生效';
+export const CONSOLE_PROMPTS_SESSION_REFRESH_FAILED_TEXT =
+  '刷新会话失败，请稍后重试';
+
+/** Raw 未保存离开拦截确认框文案。 */
+export const CONSOLE_PROMPTS_UNSAVED_TITLE = '有未保存的改动';
+export const CONSOLE_PROMPTS_UNSAVED_TEXT =
+  '离开 Raw 自由编辑前，是否保存当前修改？选择「不保存」将丢弃改动并关闭自由编辑模式。';
+export const CONSOLE_PROMPTS_UNSAVED_CANCEL_TEXT = '取消';
+export const CONSOLE_PROMPTS_UNSAVED_DISCARD_TEXT = '不保存';
+export const CONSOLE_PROMPTS_UNSAVED_SAVE_TEXT = '保存';
+
+/**
+ * 全部交互按钮的 data-agy-action（便于单测定位与外部样式覆盖）。
+ *
+ * 红线：新增值一律以 prompt-layer- 前缀收敛，绝不与既有 4 个页签冲突。
+ */
+export const CONSOLE_PROMPTS_ACTIONS = Object.freeze({
+  add: 'prompt-layer-add',
+  toggle: 'prompt-layer-toggle',
+  edit: 'prompt-layer-edit',
+  remove: 'prompt-layer-delete',
+  moveUp: 'prompt-layer-move-up',
+  moveDown: 'prompt-layer-move-down',
+  reference: 'prompt-layer-ref',
+  refStyle: 'prompt-layer-ref-style',
+  tailMode: 'prompt-layer-tail-mode',
+  tailFullPreset: 'toggle-tail-full-preset',
+  triggerNow: 'prompt-layer-trigger-now',
+  view: 'prompt-layer-view',
+  rawSave: 'prompt-layer-raw-save',
+  rawToggleEdit: 'prompt-layer-raw-edit',
+  guardToggle: 'prompt-layer-guard',
+  info: 'prompt-layer-info',
+  jumpRaw: 'prompt-layer-jump-raw',
+  discard: 'prompt-layer-discard',
+  refreshSession: 'prompt-layer-refresh-session',
+  scopeSelect: 'prompt-layer-scope-select',
+  scopeCopyGlobal: 'prompt-layer-scope-copy-global',
+  scopeStartEmpty: 'prompt-layer-scope-start-empty',
+  scopeEditGlobal: 'prompt-layer-scope-edit-global',
+  scopeReset: 'prompt-layer-scope-reset',
+  dialogSave: 'prompt-layer-dialog-save',
+  dialogCancel: 'prompt-layer-dialog-cancel',
+  unsavedCancel: 'prompt-layer-unsaved-cancel',
+  unsavedDiscard: 'prompt-layer-unsaved-discard',
+  unsavedSave: 'prompt-layer-unsaved-save',
+  passthroughCancel: 'prompt-layer-passthrough-cancel',
+  passthroughJump: 'prompt-layer-passthrough-jump',
+  passthroughConfirm: 'prompt-layer-passthrough-confirm',
+  retry: 'prompt-layer-retry',
+});
 
 /* ------------------------------------------------------------------ *
  * 「账号与网页登录」文案常量（全部零方位词、零原生确认框）
@@ -1469,7 +1836,18 @@ export type ConsoleModalClient = Pick<
   | 'clearAcpLogs'
   | 'setAcpDiagnosticDebug'
 > &
-  Partial<Pick<BridgeClient, 'getLanAccessStatus' | 'setLanAccess'>>;
+  Partial<
+    Pick<
+      BridgeClient,
+      | 'getLanAccessStatus'
+      | 'setLanAccess'
+      | 'fetchPromptLayers'
+      | 'savePromptLayers'
+      | 'updatePromptLayersChatOverride'
+      | 'triggerPromptLayersTail'
+      | 'freshAcpSession'
+    >
+  >;
 
 /** 弹窗可更新的状态字段。 */
 export interface ConsoleModalStatePatch {
@@ -1603,6 +1981,16 @@ export interface ConsoleModalOptions extends ConsoleModalStatePatch {
    * 且人类可能在两次点击之间切换了聊天。
    */
   resolveKeepAliveChatKey?: () => string;
+  /**
+   * 惰性解析酒馆当前真实打开的对话键（大厅未进对话时必须返回空串，绝不回落占位符）。
+   * 缺省时回落 `resolveKeepAliveChatKey` 并自动过滤 `default` 等占位键。
+   */
+  resolvePromptActiveChatKey?: () => string;
+  /**
+   * 按需拉取酒馆真实最近聊天列表（用于提示词编排会话切换下拉框展示全部酒馆对话）。
+   * 缺省或失败时静默降级为服务端候选列表。
+   */
+  listPromptScopeChats?: () => Promise<Array<{ chatKey: string; label: string }>>;
 }
 
 /** 弹窗控制器句柄。 */
@@ -1648,7 +2036,7 @@ export interface ConsoleModalHandle {
 }
 
 function normalizeTab(value: unknown): ConsoleTab {
-  return value === 'details' || value === 'control' || value === 'logs'
+  return value === 'details' || value === 'control' || value === 'prompts' || value === 'logs'
     ? value
     : 'usage';
 }
@@ -1917,6 +2305,148 @@ export function createConsoleModal(
   let logsCopying = false;
   /** 「清空」进行中。 */
   let logsClearing = false;
+  /* ---------------- 第 5 页签「提示词编排」本地状态 ---------------- */
+
+  /** 服务端已生效的提示词编排配置（null = 尚未加载成功）。 */
+  let promptConfig: AcpPromptLayersConfig | null = null;
+  /** 是否已完成首次加载（含失败，用于区分「加载中」与「加载失败」）。 */
+  let promptLoaded = false;
+  /** 读取请求飞行中（期间只展示「正在读取提示词编排…」）。 */
+  let promptLoading = false;
+  /** 提示词读取递增序号（用于丢弃切聊 / 强制重载后迟到的旧响应，避免慢网竞态覆写）。 */
+  let promptLoadSeq = 0;
+  /** 最近一次读取失败的可读文案（空串 = 无错误）。 */
+  let promptLoadError = '';
+  /** 保存请求飞行中（期间按钮只换文案，绝不重复提交）。 */
+  let promptSaving = false;
+  /** 一次性状态提示（保存成功 / 失败，重绘后保留）。 */
+  let promptNotice: { tone: 'ok' | 'error'; text: string } | null = null;
+  /** 二级视图：分段编辑器 / Raw。 */
+  let promptView: ConsolePromptsView = 'blocks';
+  /** Raw 自由编辑是否已解锁（只读预览态为 false）。 */
+  let promptRawTakeover = false;
+  /** 进入自由编辑时的原样快照与当前草稿（决定「有没有改动」）。 */
+  let promptRawBase: PromptLayersCompiledSections = {
+    agents: '',
+    systemPrompt: '',
+    tail: '',
+  };
+  let promptRawDraft: PromptLayersCompiledSections = {
+    agents: '',
+    systemPrompt: '',
+    tail: '',
+  };
+  /** Raw 视图的一次性提示（保存成功 / 超限拦阻）。 */
+  let promptRawNotice: { tone: 'ok' | 'error'; text: string } | null = null;
+  /** 是否展开只读的内置禁工具护栏。 */
+  let promptGuardVisible = false;
+  /** 接口下发的内置 3 行护栏原文（只读展示，绝不参与编辑与保存）。 */
+  let promptGuardrailText = '';
+  /** systemPrompt 是否已变更、需要提示「↻ 刷新会话生效」。 */
+  let promptSysDirty = false;
+  /** 刷新会话请求飞行中。 */
+  let promptRefreshing = false;
+  /** 尾部「⚡ 下轮触发」的预约态与请求态。 */
+  let promptTailPending = false;
+  let promptTailBusy = false;
+  /** 添加 / 编辑条目弹窗（null = 关闭）。 */
+  let promptDialog: {
+    mode: 'add' | 'edit';
+    section: PromptLayerSection;
+    itemId: string;
+    name: string;
+    content: string;
+    error: string;
+  } | null = null;
+  /** 「丢弃未识别内容」原地二次确认的武装分区与超时定时器。 */
+  let promptDiscardArmedSection: PromptLayerSection | null = null;
+  let promptDiscardTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Raw 未保存离开拦截：待执行的离开动作 + 确认框开关 + 就地错误。 */
+  let promptPendingLeave: (() => void) | null = null;
+  let promptUnsavedOpen = false;
+  let promptUnsavedError = '';
+  /** 结构化编辑会清理本区未识别游离内容时的二次确认弹窗（null = 关闭）。 */
+  let promptPassthroughConfirm: {
+    section: PromptLayerSection;
+    apply: () => void;
+  } | null = null;
+  /** 「ⓘ」气泡的当前分区、固定态与两个悬停定时器。 */
+  let promptInfoKey: PromptLayerSection | null = null;
+  let promptInfoPinned = false;
+  let promptInfoOpenTimer: ReturnType<typeof setTimeout> | null = null;
+  let promptInfoCloseTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 重绘后失效的实时节点引用（Raw 字节数 / 未识别徽章 / 状态标签 / 弹窗计数）。 */
+  let promptRawStatusNode: HTMLElement | null = null;
+  let promptRawSaveNode: HTMLButtonElement | null = null;
+  let promptRawNoticeNode: HTMLElement | null = null;
+  let promptRawByteNodes: Partial<Record<PromptLayerSection, HTMLElement>> = {};
+  let promptRawUnrecNodes: Partial<Record<PromptLayerSection, HTMLElement>> = {};
+  let promptInfoAnchorNodes: Partial<Record<PromptLayerSection, HTMLElement>> = {};
+  let promptDialogCountNode: HTMLElement | null = null;
+  let promptDialogErrorNode: HTMLElement | null = null;
+  /** 新建条目的自增序号（只在内存里保证 id 稳定唯一）。 */
+  let promptItemSeq = 0;
+
+  /* ---------------- 会话作用域（全局默认 / 单个酒馆对话）本地状态 ---------------- */
+
+  /**
+   * 当前编辑的提示词作用域。
+   *
+   * 默认选中逻辑：进到某个酒馆对话 → `'chat'`（自动带上对话键）；
+   * 停在酒馆大厅（未进对话）→ `'global'`。绝不盲目替人类切走。
+   */
+  let promptScope: PromptLayersScope = 'global';
+  /** 当前下拉选中的对话键（全局默认时为空串）。 */
+  let promptScopeChatKey = '';
+  /** 选中对话是否已单独定制（false = 跟随全局默认）。 */
+  let promptScopeHasOverride = false;
+  /** 选中对话是否已建立活跃 ACP 会话（大厅 / 首轮未发为 false）。 */
+  let promptScopeHasActiveSession = false;
+  /**
+   * 服务端是否明确下发过 `hasActiveSession`。
+   *
+   * 关键：老服务端 / 老 mock 不带该字段时，绝不能被当成「明确没有会话」，
+   * 否则既有 UI 单测会被锁成只读或再也测不出「↻ 换新会话生效」。
+   */
+  let promptScopeHasActiveSessionKnown = false;
+  /** 服务端最近一次载荷是否明确下发 `systemPromptNeedsSessionRefresh` 及其值。 */
+  let promptSysServerKnown = false;
+  let promptSysServerValue = false;
+  /** 服务端是否已启用多对话能力（返回过 `scope` 或 `chatScopes`）。 */
+  let promptScopeMultiChatCapable = false;
+  /** 下拉框候选对话列表（当前对话置顶 → 已定制 → 其余历史对话）。 */
+  let promptScopeOptions: AcpPromptLayersChatScopeOption[] = [];
+  /** 从插件只读端点拉回的酒馆真实全部对话列表（纯展示与精确 `chatKey` 映射）。 */
+  let promptRecentChats: Array<{ chatKey: string; label: string }> = [];
+  let promptRecentChatsLoading = false;
+  /** 开启定制 / 恢复全局请求飞行中（期间按钮禁用，防连点）。 */
+  let promptScopeBusy = false;
+  /** 「恢复跟随全局」原地二次点击确认是否已武装。 */
+  let promptScopeResetArmed = false;
+  let promptScopeResetTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 人类是否手动在下拉框切过会话（避免非切聊重绘把选择跳回去）。 */
+  let promptScopeUserPinned = false;
+
+  /**
+   * 常驻弹窗遮罩层（添加 / 编辑条目 + Raw 未保存确认框）。
+   *
+   * 挂在弹窗壳体内部（`#agy-console-modal` 下），重绘时只重建内容，
+   * 绝不影响既有 4 个页签的 DOM 契约。
+   */
+  const promptOverlay = createNode(doc, 'div', 'agy-console-prompt-overlay agy-hidden');
+  promptOverlay.id = CONSOLE_PROMPTS_OVERLAY_ID;
+  promptOverlay.dataset.open = 'false';
+  /** 常驻「ⓘ」气泡（三区共用一枚，无边框图标随悬停 / 固定切换高亮）。 */
+  const promptInfoPopover = createNode(
+    doc,
+    'div',
+    'agy-console-prompt-popover agy-hidden',
+  );
+  promptInfoPopover.id = CONSOLE_PROMPTS_INFO_POPOVER_ID;
+  promptInfoPopover.setAttribute('role', 'tooltip');
+  const promptInfoBody = createNode(doc, 'div', 'agy-console-prompt-popover-body');
+  promptInfoPopover.append(promptInfoBody);
+
   /** 是否处于边缘收起态。 */
   let docked = false;
   /** 拖动中的位置与缩放后的尺寸（切换 Tab / 收边展开 / 关闭再打开全部保留）。 */
@@ -2077,7 +2607,8 @@ export function createConsoleModal(
   const resizeSE = createNode(doc, 'div', 'agy-console-resize-se');
   resizeSE.dataset.agyAction = 'resize-se';
 
-  modal.append(head, tabBar, body, resizeE, resizeS, resizeSE);
+  // 第 5 页签的弹窗遮罩层 / ⓘ 气泡与既有骨架并列，绝不侵入既有 4 个页签的节点。
+  modal.append(head, tabBar, body, promptOverlay, promptInfoPopover, resizeE, resizeS, resizeSE);
   backdrop.append(modal, dockTab);
 
   /* ---------------- 视口与尺寸计算 ---------------- */
@@ -5477,207 +6008,6 @@ export function createConsoleModal(
     void armKeepAliveNow();
   };
 
-  const renderKeepAliveCard = (): HTMLElement => {
-    const { card, content } = sectionCard(CONSOLE_KEEP_ALIVE_CARD_TITLE);
-    const view = currentKeepAlive();
-
-    /**
-     * 「⚡ 立刻保活」按钮 + 说明。
-     *
-     * 说明**恒在**渲染（`off` 档同样可见），保证人类在任何档位都能看到
-     * 「这次点击到底会发生什么」，且绝不改动定期保活配置。
-     */
-    const renderKeepAliveNow = (host?: HTMLElement): void => {
-      // 与「保存保活设置」同处一条操作行；`off` 档没有保存按钮时自建一条。
-      const nowActions = host ?? createNode(doc, 'div', 'agy-console-card-actions');
-      const nowButton = createButton(doc, CONSOLE_KEEP_ALIVE_NOW_CLASS, '');
-      nowButton.id = CONSOLE_KEEP_ALIVE_NOW_ID;
-      nowButton.dataset.agyAction = CONSOLE_KEEP_ALIVE_NOW_ACTION;
-      const pending = keepAlivePendingOnce === true;
-      nowButton.classList.toggle(
-        CONSOLE_KEEP_ALIVE_NOW_PENDING_CLASS,
-        pending,
-      );
-      nowButton.classList.toggle(CONSOLE_KEEP_ALIVE_NOW_ARMED_CLASS, pending);
-      nowButton.dataset.state = keepAliveNowBusy
-        ? 'busy'
-        : pending
-          ? 'pending'
-          : 'idle';
-      nowButton.setAttribute('aria-pressed', pending ? 'true' : 'false');
-      if (keepAliveNowBusy) {
-        nowButton.textContent = CONSOLE_KEEP_ALIVE_NOW_BUSY_TEXT;
-        nowButton.setAttribute('aria-busy', 'true');
-      } else {
-        nowButton.textContent = pending
-          ? CONSOLE_KEEP_ALIVE_NOW_PENDING_TEXT
-          : CONSOLE_KEEP_ALIVE_NOW_TEXT;
-        nowButton.removeAttribute('aria-busy');
-      }
-      nowButton.disabled = keepAliveNowBusy || keepAliveSaving;
-      nowButton.title = pending
-        ? CONSOLE_KEEP_ALIVE_NOW_CANCELLED_NOTICE
-        : formatKeepAliveNowDescription(view.mode);
-      nowButton.addEventListener('click', () => onKeepAliveNowClick());
-      nowActions.append(nowButton);
-      if (!host) content.append(nowActions);
-      content.append(
-        createNode(
-          doc,
-          'p',
-          'agy-console-muted agy-console-keepalive-now-desc',
-          formatKeepAliveNowDescription(view.mode),
-        ),
-      );
-      if (keepAliveNowNotice) {
-        content.append(
-          createNode(
-            doc,
-            'p',
-            keepAliveNowNotice.tone === 'ok' ? 'agy-console-ok' : 'agy-console-error',
-            keepAliveNowNotice.text,
-          ),
-        );
-      }
-    };
-
-    const group = createNode(doc, 'div', 'agy-console-segmented agy-console-keepalive-group');
-    group.setAttribute('role', 'group');
-    for (const item of CONSOLE_KEEP_ALIVE_MODE_LABELS) {
-      const active = item.value === view.mode;
-      const button = createButton(
-        doc,
-        'agy-console-segment' + (active ? ' is-active' : ''),
-        item.label,
-      );
-      button.dataset.agyAction = CONSOLE_KEEP_ALIVE_MODE_ACTION;
-      button.dataset.mode = item.value;
-      button.setAttribute('aria-pressed', active ? 'true' : 'false');
-      button.disabled = keepAliveSaving;
-      button.addEventListener('click', () => onPickKeepAliveMode(item.value));
-      group.append(button);
-    }
-    content.append(group);
-
-    if (view.mode === 'off') {
-      content.append(
-        createNode(doc, 'p', 'agy-console-option-desc', CONSOLE_KEEP_ALIVE_EMPTY_TEXT_HINT),
-      );
-      // `off` 档同样提供「⚡ 立刻保活」：一次性完整预设救援，
-      // 绝不把定期保活配置改成开启（说明文案已明确写清）。
-      renderKeepAliveNow();
-      return card;
-    }
-
-    // 间隔设置行：每隔 [ N ] 轮增量刷新
-    const intervalRow = createNode(doc, 'div', 'agy-console-keepalive-interval-row');
-    intervalRow.append(
-      createNode(doc, 'span', 'agy-console-keepalive-label', CONSOLE_KEEP_ALIVE_INTERVAL_PREFIX),
-    );
-    const intervalInput = createNode(doc, 'input', CONSOLE_KEEP_ALIVE_INTERVAL_CLASS);
-    intervalInput.type = 'number';
-    intervalInput.min = String(ACP_KEEP_ALIVE_INTERVAL_MIN);
-    intervalInput.max = String(ACP_KEEP_ALIVE_INTERVAL_MAX);
-    intervalInput.step = '1';
-    intervalInput.value = String(view.intervalTurns);
-    intervalInput.disabled = keepAliveSaving;
-    intervalInput.setAttribute('aria-label', CONSOLE_KEEP_ALIVE_INTERVAL_LABEL);
-    intervalInput.addEventListener('focus', () => {
-      keepAliveEditing = true;
-    });
-    intervalInput.addEventListener('blur', () => {
-      keepAliveEditing = false;
-    });
-    intervalInput.addEventListener('change', () => {
-      const parsed = clampAcpKeepAliveIntervalTurns(intervalInput.value);
-      // 非法 / 越界输入立刻就地回写夹取后的值，绝不留一个脏数字在框里。
-      intervalInput.value = String(parsed);
-      enterKeepAliveDraft({ intervalTurns: parsed });
-      if (opened) render();
-    });
-    intervalRow.append(
-      intervalInput,
-      createNode(doc, 'span', 'agy-console-keepalive-label', CONSOLE_KEEP_ALIVE_INTERVAL_SUFFIX),
-    );
-    content.append(intervalRow);
-    keepAliveIntervalNode = intervalInput;
-
-    if (view.mode === 'custom') {
-      // 多行文本框：**绝不预填任何默认规则**，一律由用户自填。
-      const textarea = createNode(doc, 'textarea', CONSOLE_KEEP_ALIVE_TEXTAREA_CLASS);
-      textarea.rows = 4;
-      textarea.value = view.customText;
-      textarea.placeholder = CONSOLE_KEEP_ALIVE_TEXTAREA_PLACEHOLDER;
-      textarea.disabled = keepAliveSaving;
-      textarea.setAttribute('aria-label', CONSOLE_KEEP_ALIVE_CARD_TITLE);
-      const counter = createNode(
-        doc,
-        'span',
-        'agy-console-keepalive-counter',
-        formatKeepAliveCounter(view.customText.length),
-      );
-      textarea.addEventListener('focus', () => {
-        keepAliveEditing = true;
-      });
-      textarea.addEventListener('blur', () => {
-        keepAliveEditing = false;
-      });
-      textarea.addEventListener('input', () => {
-        const raw = String(textarea.value ?? '');
-        const clipped = raw.slice(0, CONSOLE_KEEP_ALIVE_TEXT_MAX_LENGTH);
-        if (clipped !== raw) textarea.value = clipped;
-        enterKeepAliveDraft({ customText: clipped });
-        if (keepAliveCounterNode) {
-          keepAliveCounterNode.textContent = formatKeepAliveCounter(clipped.length);
-        }
-      });
-      content.append(textarea, counter);
-      keepAliveTextareaNode = textarea;
-      keepAliveCounterNode = counter;
-      content.append(
-        createNode(doc, 'p', 'agy-console-muted', CONSOLE_KEEP_ALIVE_EMPTY_TEXT_HINT),
-      );
-    } else {
-      content.append(
-        createNode(
-          doc,
-          'p',
-          'agy-console-option-desc',
-          CONSOLE_KEEP_ALIVE_FULL_PRESET_DESCRIPTION,
-        ),
-      );
-    }
-
-    // 显式保存按钮 + 一次性轻反馈。
-    const actions = createNode(doc, 'div', 'agy-console-card-actions');
-    const save = createButton(
-      doc,
-      'agy-console-btn agy-console-keepalive-save',
-      keepAliveSaving ? CONSOLE_KEEP_ALIVE_SAVING_TEXT : CONSOLE_KEEP_ALIVE_SAVE_TEXT,
-    );
-    save.setAttribute('data-agy-action', CONSOLE_KEEP_ALIVE_SAVE_ACTION);
-    save.disabled = keepAliveSaving;
-    save.addEventListener('click', () => {
-      if (disposed || keepAliveSaving) return;
-      void saveKeepAlive(currentKeepAlive());
-    });
-    actions.append(save);
-    // 「⚡ 立刻保活」与「保存保活设置」并排落在同一条操作行。
-    renderKeepAliveNow(actions);
-    content.append(actions);
-    if (keepAliveNotice) {
-      content.append(
-        createNode(
-          doc,
-          keepAliveNotice.tone === 'ok' ? 'p' : 'p',
-          keepAliveNotice.tone === 'ok' ? 'agy-console-ok' : 'agy-console-error',
-          keepAliveNotice.text,
-        ),
-      );
-    }
-    return card;
-  };
-
   const renderControlTab = (): void => {
     restartButton = null;
     clearButton = null;
@@ -5690,7 +6020,6 @@ export function createConsoleModal(
       renderEngineModeCard(),
       renderPrefillCompatCard(),
       renderSessionPolicyCard(),
-      renderKeepAliveCard(),
       renderServiceCard(),
       renderNoticeCard(),
     );
@@ -5819,6 +6148,3059 @@ export function createConsoleModal(
     body.append(list);
     // 本 Tab 零定时器：只在切到该 Tab、点击「刷新」、切换筛选与「清空」后按需请求。
   }
+  /* ---------------- 第 5 页签：提示词编排（数据与交互） ---------------- */
+
+  /** 三个分区的固定顺序（渲染 / 遍历共用）。 */
+  const PROMPT_SECTIONS: readonly PromptLayerSection[] = [
+    'agents',
+    'systemPrompt',
+    'tail',
+  ];
+
+  const promptConfigOrEmpty = (): AcpPromptLayersConfig =>
+    promptConfig ?? createEmptyPromptLayersConfig();
+
+  const formatPromptBytes = (bytes: unknown): string => {
+    const numeric = Number(bytes);
+    const safe = Number.isFinite(numeric) && numeric > 0 ? Math.trunc(numeric) : 0;
+    return safe.toLocaleString('en-US') + ' B';
+  };
+
+  const formatPromptAgentsBytes = (bytes: unknown): string => {
+    const numeric = Number(bytes);
+    const safe = Number.isFinite(numeric) && numeric > 0 ? Math.trunc(numeric) : 0;
+    return (
+      safe.toLocaleString('en-US') +
+      ' / ' +
+      AGENTS_MD_MAX_BYTES.toLocaleString('en-US') +
+      ' B'
+    );
+  };
+
+  const promptItems = (section: PromptLayerSection): PromptLayerItem[] => {
+    const cfg = promptConfigOrEmpty();
+    if (section === 'agents') return cfg.agents;
+    if (section === 'systemPrompt') return cfg.systemPrompt;
+    return cfg.tail.ownItems;
+  };
+
+  const promptSectionName = (section: PromptLayerSection): string =>
+    CONSOLE_PROMPTS_SECTION_TITLES[section];
+
+  /** 深拷贝一份配置，后续所有变更都在副本上完成。 */
+  const clonePromptConfig = (
+    source: AcpPromptLayersConfig,
+  ): AcpPromptLayersConfig => ({
+    version: 1,
+    agents: source.agents.map((item) => ({ ...item })),
+    systemPrompt: source.systemPrompt.map((item) => ({ ...item })),
+    tail: {
+      mode: source.tail.mode,
+      intervalTurns: source.tail.intervalTurns,
+      includeFullPreset: source.tail.includeFullPreset === true,
+      refs: source.tail.refs.map((ref) => ({ ...ref })),
+      ownItems: source.tail.ownItems.map((item) => ({ ...item })),
+    },
+    rawPassthrough: {
+      agents: source.rawPassthrough.agents
+        ? { ...source.rawPassthrough.agents }
+        : null,
+      systemPrompt: source.rawPassthrough.systemPrompt
+        ? { ...source.rawPassthrough.systemPrompt }
+        : null,
+      tail: source.rawPassthrough.tail ? { ...source.rawPassthrough.tail } : null,
+    },
+  });
+
+  /** 用「实际生效」的三区文本复位 Raw 快照（保存 / 加载 / 放弃改动共用）。 */
+  const resetPromptRawDrafts = (): void => {
+    const compiled = getEffectiveCompiled(promptConfigOrEmpty());
+    promptRawBase = {
+      agents: compiled.agents,
+      systemPrompt: compiled.systemPrompt,
+      tail: compiled.tail,
+    };
+    promptRawDraft = {
+      agents: compiled.agents,
+      systemPrompt: compiled.systemPrompt,
+      tail: compiled.tail,
+    };
+  };
+
+  /** 当前是否处于「自由编辑且确有未保存改动」的状态。 */
+  const isPromptRawDirty = (): boolean =>
+    promptRawTakeover &&
+    PROMPT_SECTIONS.some(
+      (section) => promptRawDraft[section] !== promptRawBase[section],
+    );
+
+  const readablePromptError = (error: unknown, fallback: string): string => {
+    if (error && typeof error === 'object') {
+      const message = (error as { message?: unknown }).message;
+      if (typeof message === 'string' && message.trim()) return message.trim();
+    }
+    return fallback;
+  };
+
+  /** 服务端原始载荷里是否**明确**带上了某个字段（区分「false」与「老服务端没说」）。 */
+  const hasPromptPayloadField = (source: unknown, key: string): boolean => {
+    if (!source || typeof source !== 'object') return false;
+    try {
+      return Object.prototype.hasOwnProperty.call(source, key);
+    } catch {
+      return false;
+    }
+  };
+
+  /* ---------------- 会话作用域：纯判定辅助 ---------------- */
+
+  /**
+   * 当前是否处于某具体对话的「跟随全局默认」只读预览态。
+   *
+   * 精确定义：只有明确落在具体对话作用域，且服务端表明该对话**尚未**
+   * 单独定制时才成立。老服务端 / 老 mock 没有多对话字段时一律按传统
+   * 单套可编辑模式处理，绝不让既有 UI 单测被锁成只读。
+   */
+  const isPromptFollowingGlobal = (): boolean =>
+    promptScope === 'chat' &&
+    Boolean(promptScopeChatKey) &&
+    promptScopeHasOverride !== true;
+
+  /** 跟随全局时三区只读预览：结构化编辑一律就地拦阻（UI 同时会禁用按钮）。 */
+  const isPromptEditingLocked = (): boolean => isPromptFollowingGlobal();
+
+  /**
+   * 是否允许乐观点亮「↻ 换新会话生效」。
+   *
+   * 三条硬规则（顺序即优先级）：
+   * 1. 服务端明确下发 `hasActiveSession` 时**只信它**：大厅 / 首轮未发
+   *    （false）绝不点亮，有活跃会话（true）才允许乐观置脏；
+   * 2. 老服务端没有该字段、但明确说「不需要刷新」时同样不点亮；
+   * 3. 更老的 mock 两者都没有：仅在确实存在会话 ID 时按传统行为乐观点亮。
+   */
+  const canPromptPromptSessionRefresh = (): boolean => {
+    if (promptScopeHasActiveSessionKnown) return promptScopeHasActiveSession === true;
+    if (promptSysServerKnown && promptSysServerValue !== true) return false;
+    return Boolean(currentSessionId);
+  };
+
+  /** 占位聊天键判定：酒馆大厅 / 缺省占位键一律按「未进对话」处理。 */
+  const isPlaceholderPromptChatKey = (raw: unknown): boolean => {
+    const key = String(raw ?? '').trim();
+    if (!key) return true;
+    const lower = key.toLowerCase();
+    return (
+      lower === 'default' ||
+      lower === '__global__' ||
+      key === CONSOLE_PROMPTS_SCOPE_ACTIVE_FALLBACK_LABEL ||
+      key === '未打开对话'
+    );
+  };
+
+  /** 读取当前真实打开的酒馆对话键（大厅态恒返回空串，绝不冒出幽灵「当前对话」）。 */
+  const resolvePromptActiveChatKey = (): string => {
+    let raw = '';
+    if (typeof options.resolvePromptActiveChatKey === 'function') {
+      try {
+        raw = String(options.resolvePromptActiveChatKey() ?? '').trim();
+      } catch {
+        raw = '';
+      }
+    } else {
+      raw = resolveKeepAliveChatKey();
+    }
+    return isPlaceholderPromptChatKey(raw) ? '' : raw;
+  };
+
+  /** 把 `角色名::存档名` 格式化为清爽下拉标题（同角色多存档带精简日期时间）。 */
+  const formatPromptChatKeyLabel = (chatKey: string): string => {
+    const key = String(chatKey ?? '').trim();
+    if (!key) return '';
+    const sep = key.indexOf('::');
+    if (sep < 0) return key;
+    const name = key.slice(0, sep).trim();
+    const rawId = key.slice(sep + 2).trim();
+    if (!name) return rawId || key;
+    if (!rawId || rawId === name) return name;
+    let suffix = rawId;
+    const dupPrefix = name + ' - ';
+    if (suffix.startsWith(dupPrefix)) {
+      suffix = suffix.slice(dupPrefix.length).trim();
+    }
+    const timeMatch = suffix.match(
+      /^(\d{4}-\d{2}-\d{2})@(\d{2})h(\d{2})m(?:\d{2}s(?:\d+ms)?)?$/,
+    );
+    if (timeMatch) {
+      suffix = timeMatch[1] + ' ' + timeMatch[2] + ':' + timeMatch[3];
+    }
+    return suffix ? name + ' · ' + suffix : name;
+  };
+
+  /** 会话键对应的展示名（优先酒馆最近列表 / 服务端标题，其次自动美化 `chatKey`）。 */
+  const promptScopeChatLabel = (chatKey: string): string => {
+    const key = String(chatKey ?? '').trim();
+    if (!key) return '';
+    const recent = promptRecentChats.find((entry) => entry.chatKey === key);
+    if (recent && recent.label.trim()) return recent.label.trim();
+    const found = promptScopeOptions.find((option) => option.chatKey === key);
+    if (found && found.label.trim() && found.label.trim() !== key) {
+      return found.label.trim();
+    }
+    const formatted = formatPromptChatKeyLabel(key);
+    if (formatted) return formatted;
+    return key === resolvePromptActiveChatKey()
+      ? CONSOLE_PROMPTS_SCOPE_ACTIVE_FALLBACK_LABEL
+      : CONSOLE_PROMPTS_SCOPE_PICKED_FALLBACK_LABEL;
+  };
+
+  /** 静默按需刷新酒馆真实最近聊天列表（只在打开提示词页签时触发一次，零轮询）。 */
+  const refreshPromptRecentChats = (): void => {
+    if (disposed || promptRecentChatsLoading) return;
+    if (typeof options.listPromptScopeChats !== 'function') return;
+    promptRecentChatsLoading = true;
+    void Promise.resolve(options.listPromptScopeChats())
+      .then((items) => {
+        if (disposed) return;
+        promptRecentChatsLoading = false;
+        if (!Array.isArray(items)) return;
+        const cleaned: Array<{ chatKey: string; label: string }> = [];
+        const seen = new Set<string>();
+        for (const item of items) {
+          const chatKey = String(item?.chatKey ?? '').trim();
+          if (!chatKey || isPlaceholderPromptChatKey(chatKey) || seen.has(chatKey)) continue;
+          seen.add(chatKey);
+          const label =
+            String(item?.label ?? '').trim() || formatPromptChatKeyLabel(chatKey);
+          cleaned.push({ chatKey, label });
+        }
+        promptRecentChats = cleaned;
+        if (opened && activeTab === 'prompts') render();
+      })
+      .catch(() => {
+        promptRecentChatsLoading = false;
+      });
+  };
+
+  /** 下拉框当前值（`global` 或 `chat:<chatKey>`）。 */
+  const promptScopeSelectValue = (): string =>
+    promptScope === 'chat' && promptScopeChatKey
+      ? 'chat:' + promptScopeChatKey
+      : 'global';
+
+  /** 下拉框选项文案：当前对话前缀 + 标题 + 已定制标记。 */
+  const formatPromptScopeOptionLabel = (
+    option: AcpPromptLayersChatScopeOption,
+  ): string =>
+    (option.isActive ? CONSOLE_PROMPTS_SCOPE_ACTIVE_PREFIX : '') +
+    (option.label.trim() || formatPromptChatKeyLabel(option.chatKey) || option.chatKey) +
+    (option.hasOverride ? ' · ' + CONSOLE_PROMPTS_SCOPE_CUSTOM_BADGE : '');
+
+  /**
+   * 构造下拉框候选：合并「当前真实对话 → 服务端已定制对话 → 酒馆全部最近对话」，
+   * 绝不纳入 `default` 等占位键，且优先使用清爽可读标题。
+   */
+  const promptScopeMenuOptions = (): AcpPromptLayersChatScopeOption[] => {
+    const map = new Map<string, AcpPromptLayersChatScopeOption>();
+    const activeKey = resolvePromptActiveChatKey();
+    const recentLabelByKey = new Map<string, string>();
+    for (const recent of promptRecentChats) {
+      if (recent.chatKey && recent.label) recentLabelByKey.set(recent.chatKey, recent.label);
+    }
+
+    const upsert = (entry: AcpPromptLayersChatScopeOption): void => {
+      const chatKey = String(entry.chatKey ?? '').trim();
+      if (!chatKey || isPlaceholderPromptChatKey(chatKey)) return;
+      const preferredLabel =
+        recentLabelByKey.get(chatKey) ||
+        (entry.label.trim() && entry.label.trim() !== chatKey ? entry.label.trim() : '') ||
+        formatPromptChatKeyLabel(chatKey);
+      const existing = map.get(chatKey);
+      if (existing) {
+        existing.hasOverride = existing.hasOverride || entry.hasOverride === true;
+        existing.isActive = existing.isActive || entry.isActive === true || chatKey === activeKey;
+        existing.hasActiveSession =
+          existing.hasActiveSession || entry.hasActiveSession === true;
+        if (preferredLabel && existing.label === chatKey) {
+          existing.label = preferredLabel;
+        }
+        return;
+      }
+      map.set(chatKey, {
+        chatKey,
+        label: preferredLabel || chatKey,
+        hasOverride: entry.hasOverride === true,
+        isActive: entry.isActive === true || (Boolean(activeKey) && chatKey === activeKey),
+        hasActiveSession: entry.hasActiveSession === true,
+      });
+    };
+
+    for (const option of promptScopeOptions) {
+      upsert({
+        chatKey: option.chatKey,
+        label: option.label,
+        hasOverride: option.hasOverride === true,
+        isActive: option.isActive === true,
+        hasActiveSession: option.hasActiveSession === true,
+      });
+    }
+    for (const recent of promptRecentChats) {
+      upsert({
+        chatKey: recent.chatKey,
+        label: recent.label,
+        hasOverride: false,
+        isActive: Boolean(activeKey) && recent.chatKey === activeKey,
+        hasActiveSession: false,
+      });
+    }
+    if (
+      promptScope === 'chat' &&
+      promptScopeChatKey &&
+      !isPlaceholderPromptChatKey(promptScopeChatKey)
+    ) {
+      upsert({
+        chatKey: promptScopeChatKey,
+        label: promptScopeChatLabel(promptScopeChatKey),
+        hasOverride: promptScopeHasOverride === true,
+        isActive: Boolean(activeKey) && promptScopeChatKey === activeKey,
+        hasActiveSession: promptScopeHasActiveSession === true,
+      });
+    }
+    if (activeKey) {
+      upsert({
+        chatKey: activeKey,
+        label: promptScopeChatLabel(activeKey),
+        hasOverride:
+          activeKey === promptScopeChatKey && promptScopeHasOverride === true,
+        isActive: true,
+        hasActiveSession:
+          activeKey === promptScopeChatKey && promptScopeHasActiveSession === true,
+      });
+    }
+
+    return Array.from(map.values()).sort((left, right) => {
+      if (left.isActive !== right.isActive) return left.isActive ? -1 : 1;
+      if (left.hasOverride !== right.hasOverride) return left.hasOverride ? -1 : 1;
+      return 0;
+    });
+  };
+
+  /** 把服务端载荷落进本地状态（三区 Raw 快照随之复位）。 */
+  const applyPromptPayload = (payload: AcpPromptLayersApiPayload | null): void => {
+    const safe = payload ?? normalizeAcpPromptLayersPayload(null);
+    promptConfig = safe.config;
+    promptGuardrailText = String(safe.guardrailText ?? '').trim();
+    promptTailPending = safe.pendingManualTrigger === true;
+    // 服务端回执是唯一真相源：明确下发的两个布尔字段逐值采纳。
+    promptSysServerKnown = hasPromptPayloadField(
+      payload,
+      'systemPromptNeedsSessionRefresh',
+    );
+    promptSysServerValue = safe.systemPromptNeedsSessionRefresh === true;
+    promptSysDirty = promptSysServerValue;
+    promptScopeHasActiveSessionKnown = hasPromptPayloadField(
+      payload,
+      'hasActiveSession',
+    );
+    promptScopeHasActiveSession = safe.hasActiveSession === true;
+    // 大厅 / 首轮未发（明确 hasActiveSession === false）：任何情况下都不亮。
+    if (promptScopeHasActiveSessionKnown && !promptScopeHasActiveSession) {
+      promptSysDirty = false;
+    }
+    const scopeAware = safe.scope !== undefined || safe.chatScopes !== undefined;
+    if (scopeAware) promptScopeMultiChatCapable = true;
+    if (Array.isArray(safe.chatScopes)) promptScopeOptions = safe.chatScopes;
+    if (safe.hasOverride !== undefined) {
+      promptScopeHasOverride = safe.hasOverride === true;
+    } else if (!scopeAware) {
+      // 老服务端 / 老 mock：没有任何多对话字段 → 传统单套可编辑模式。
+      promptScopeHasOverride = true;
+    }
+    // 跟随全局只读预览态下绝不允许停留在 Raw 自由编辑（防误改全局）。
+    if (isPromptFollowingGlobal()) promptRawTakeover = false;
+    promptLoaded = true;
+    promptRawNotice = null;
+    resetPromptRawDrafts();
+    syncPromptRawLiveNodes();
+  };
+
+  /** 按需读取一次提示词编排（首次切到该页签 / 切聊重载 / 人类点「重试」时调用）。 */
+  const loadPromptLayers = async (force = false): Promise<void> => {
+    if (disposed) return;
+    if (!force && promptLoading) return;
+    if (promptConfig && !force) return;
+    const fetcher =
+      client && typeof client.fetchPromptLayers === 'function'
+        ? client.fetchPromptLayers
+        : null;
+    if (!fetcher) {
+      promptLoadError = CONSOLE_PROMPTS_LOAD_FAILED_TEXT;
+      if (opened && activeTab === 'prompts') render();
+      return;
+    }
+    const seq = ++promptLoadSeq;
+    promptLoading = true;
+    promptLoadError = '';
+    if (opened && activeTab === 'prompts') render();
+    let failure = '';
+    // 请求按「当前选中的作用域」发出：具体对话带 scope + chatKey，全局默认不带参数
+    //（与旧调用逐字节一致，绝不因为新增下拉框而改变全局默认的请求形态）。
+    const requestScope: PromptLayersScope = promptScope;
+    const chatKey = requestScope === 'chat' ? promptScopeChatKey : '';
+    let staleByChatSwitch = false;
+    try {
+      const payload = chatKey
+        ? await fetcher.call(client, { scope: 'chat', chatKey })
+        : await fetcher.call(client);
+      if (disposed || seq !== promptLoadSeq) return;
+      // 只按「本次请求发出时的作用域状态」判迟到：人类可能刻意切到别的对话
+      // 浏览 / 定制，绝不能因为与当前活跃酒馆对话不同就判为过期而无限重载。
+      if (
+        promptScope !== requestScope ||
+        (requestScope === 'chat' && promptScopeChatKey !== chatKey)
+      ) {
+        staleByChatSwitch = true;
+      } else {
+        applyPromptPayload(payload);
+      }
+    } catch (error) {
+      if (disposed || seq !== promptLoadSeq) return;
+      failure = readablePromptError(error, CONSOLE_PROMPTS_LOAD_FAILED_TEXT);
+    }
+    if (disposed || seq !== promptLoadSeq) return;
+    promptLoading = false;
+    if (staleByChatSwitch) {
+      void loadPromptLayers(true);
+      return;
+    }
+    promptLoadError = failure;
+    if (opened && activeTab === 'prompts') render();
+  };
+
+  /**
+   * 首次进入「提示词编排」时的默认选中（严格按用户确认的行为）：
+   * - 已进某个酒馆对话 → 默认选中该对话（已定制直接进专属编辑；未定制展示
+   *   「跟随全局默认」状态条 + 只读预览，防止误改全局）；
+   * - 停在酒馆大厅（未进对话）→ 默认选中「全局默认」。
+   */
+  const applyDefaultPromptScope = (): void => {
+    const activeKey = resolvePromptActiveChatKey();
+    promptScope = activeKey ? 'chat' : 'global';
+    promptScopeChatKey = activeKey ? activeKey : '';
+    promptScopeHasOverride = false;
+    promptScopeHasActiveSession = false;
+    promptScopeHasActiveSessionKnown = false;
+  };
+
+  const ensurePromptLayersLoaded = (): void => {
+    refreshPromptRecentChats();
+    if (promptLoading || promptConfig || promptLoadError) return;
+    // 人类手动在下拉框切过会话：重开页签 / 重试时绝不把选择跳回默认。
+    if (!promptScopeUserPinned) applyDefaultPromptScope();
+    void loadPromptLayers();
+  };
+
+  /**
+   * 乐观保存：先本地生效并立即重绘，服务端拒绝时整体回滚并给出可读提示。
+   *
+   * 红线：任何一次失败都绝不静默丢数据；提示只包含服务端可读文案与字节数。
+   */
+  const persistPromptConfig = async (
+    next: AcpPromptLayersConfig,
+    successText = '',
+  ): Promise<boolean> => {
+    if (disposed) return false;
+    const previous = promptConfig;
+    promptConfig = next;
+    promptSaving = true;
+    promptNotice = null;
+    if (opened && activeTab === 'prompts') render();
+    let saved = false;
+    let failure = '';
+    // 保存必须落在当前选中的作用域：具体对话 → 只为该对话写覆盖；
+    // 全局默认 → 保持既有「不带作用域」的请求形态。
+    const requestScope: PromptLayersScope = promptScope;
+    const chatKey = requestScope === 'chat' ? promptScopeChatKey : '';
+    const chatLabel = chatKey ? promptScopeChatLabel(chatKey) : '';
+    try {
+      const saver =
+        client && typeof client.savePromptLayers === 'function'
+          ? client.savePromptLayers
+          : null;
+      if (!saver) throw new Error(CONSOLE_PROMPTS_SAVE_FAILED_TEXT);
+      const payload = chatKey
+        ? await saver.call(client, next, {
+            scope: 'chat',
+            chatKey,
+            ...(chatLabel ? { chatLabel } : {}),
+          })
+        : await saver.call(client, next);
+      if (disposed) return false;
+      const applied = normalizeAcpPromptLayersPayload(payload);
+      promptConfig = applied.config;
+      promptTailPending = applied.pendingManualTrigger === true;
+      // 作用域相关字段同步（绝不改变人类当前的下拉选择）。
+      // 注意：回执缺字段时保留此前已知的会话事实，绝不把「老服务端没说」误判成「没有会话」。
+      if (hasPromptPayloadField(payload, 'hasActiveSession')) {
+        promptScopeHasActiveSessionKnown = true;
+        promptScopeHasActiveSession = applied.hasActiveSession === true;
+      }
+      if (hasPromptPayloadField(payload, 'systemPromptNeedsSessionRefresh')) {
+        promptSysServerKnown = true;
+        promptSysServerValue = applied.systemPromptNeedsSessionRefresh === true;
+        // 服务端回执永远是最终真相源。
+        promptSysDirty = promptSysServerValue;
+      }
+      // 明确没有活跃会话（大厅 / 首轮未发）：回执一律把脏标记压回 false。
+      if (promptScopeHasActiveSessionKnown && !promptScopeHasActiveSession) {
+        promptSysDirty = false;
+      }
+      if (applied.scope !== undefined || applied.chatScopes !== undefined) {
+        promptScopeMultiChatCapable = true;
+      }
+      if (Array.isArray(applied.chatScopes)) {
+        promptScopeOptions = applied.chatScopes;
+      }
+      if (applied.hasOverride !== undefined) {
+        promptScopeHasOverride = applied.hasOverride === true;
+      }
+      saved = true;
+    } catch (error) {
+      failure = readablePromptError(error, CONSOLE_PROMPTS_SAVE_FAILED_TEXT);
+    }
+    if (disposed) return false;
+    promptSaving = false;
+    if (!saved) {
+      promptConfig = previous;
+      promptNotice = { tone: 'error', text: failure };
+      toast(failure);
+      if (opened && activeTab === 'prompts') render();
+      return false;
+    }
+    promptNotice = successText ? { tone: 'ok', text: successText } : null;
+    resetPromptRawDrafts();
+    if (opened && activeTab === 'prompts') render();
+    return true;
+  };
+
+  /* ---------------- 三区条目操作（启用 / 排序 / 删除 / 引用） ---------------- */
+
+  /** 某分区当前是否存在 Raw 未识别直通块。 */
+  const hasPromptRawPassthrough = (section: PromptLayerSection): boolean =>
+    Boolean(promptConfigOrEmpty().rawPassthrough[section]);
+
+  /**
+   * 结构化修改守卫：若本区存在未识别游离内容，先弹出控制台确认框（取消 / 去 Raw 检查 / 确认并清理），
+   * 绝不静默丢弃游离文本；没有游离内容时零干扰直接执行。
+   */
+  const runWithPromptPassthroughGuard = (
+    section: PromptLayerSection,
+    apply: () => void,
+  ): void => {
+    if (!hasPromptRawPassthrough(section)) {
+      apply();
+      return;
+    }
+    closePromptInfo();
+    promptUnsavedOpen = false;
+    promptUnsavedError = '';
+    promptPassthroughConfirm = { section, apply };
+    if (opened && activeTab === 'prompts') render();
+  };
+
+  const togglePromptItem = (section: PromptLayerSection, itemId: string): void => {
+    if (isPromptEditingLocked()) return;
+    const apply = (): void => {
+      const next = clonePromptConfig(promptConfigOrEmpty());
+      const list =
+        section === 'agents'
+          ? next.agents
+          : section === 'systemPrompt'
+            ? next.systemPrompt
+            : next.tail.ownItems;
+      const item = list.find((entry) => entry.id === itemId);
+      if (!item) return;
+      item.enabled = !item.enabled;
+      // 只有「确有活跃 ACP 会话」时才乐观点亮换新提示：
+      // 大厅 / 首轮未发 / 服务端明确说不需要刷新的场景一律不亮。
+      if (section === 'systemPrompt' && canPromptPromptSessionRefresh()) {
+        promptSysDirty = true;
+      }
+      // 手工启用 / 停用后，该区不再按 Raw 原样直发（与原型逐字一致）。
+      next.rawPassthrough[section] = null;
+      void persistPromptConfig(next);
+    };
+    runWithPromptPassthroughGuard(section, apply);
+  };
+
+  const movePromptItem = (
+    section: PromptLayerSection,
+    itemId: string,
+    delta: number,
+  ): void => {
+    if (isPromptEditingLocked()) return;
+    const currentList = promptItems(section);
+    const currentIndex = currentList.findIndex((entry) => entry.id === itemId);
+    const currentTarget = currentIndex + delta;
+    if (currentIndex < 0 || currentTarget < 0 || currentTarget >= currentList.length) return;
+    const apply = (): void => {
+      const next = clonePromptConfig(promptConfigOrEmpty());
+      const list =
+        section === 'agents'
+          ? next.agents
+          : section === 'systemPrompt'
+            ? next.systemPrompt
+            : next.tail.ownItems;
+      const index = list.findIndex((entry) => entry.id === itemId);
+      const target = index + delta;
+      if (index < 0 || target < 0 || target >= list.length) return;
+      const current = list[index];
+      const swapped = list[target];
+      if (!current || !swapped) return;
+      list[index] = swapped;
+      list[target] = current;
+      // 只有「确有活跃 ACP 会话」时才乐观点亮换新提示：
+      // 大厅 / 首轮未发 / 服务端明确说不需要刷新的场景一律不亮。
+      if (section === 'systemPrompt' && canPromptPromptSessionRefresh()) {
+        promptSysDirty = true;
+      }
+      next.rawPassthrough[section] = null;
+      void persistPromptConfig(next);
+    };
+    runWithPromptPassthroughGuard(section, apply);
+  };
+
+  const deletePromptItem = (section: PromptLayerSection, itemId: string): void => {
+    if (isPromptEditingLocked()) return;
+    if (!promptItems(section).some((entry) => entry.id === itemId)) return;
+    const apply = (): void => {
+      const next = clonePromptConfig(promptConfigOrEmpty());
+      const list =
+        section === 'agents'
+          ? next.agents
+          : section === 'systemPrompt'
+            ? next.systemPrompt
+            : next.tail.ownItems;
+      const index = list.findIndex((entry) => entry.id === itemId);
+      if (index < 0) return;
+      const removed = list[index];
+      list.splice(index, 1);
+      // 删除头部条目：自动清理尾部对它的全部引用（绝不留下悬空引用）。
+      if (section !== 'tail') {
+        next.tail.refs = next.tail.refs.filter(
+          (ref) => !(ref.source === section && ref.itemId === itemId),
+        );
+      }
+      // 只有「确有活跃 ACP 会话」时才乐观点亮换新提示：
+      // 大厅 / 首轮未发 / 服务端明确说不需要刷新的场景一律不亮。
+      if (section === 'systemPrompt' && canPromptPromptSessionRefresh()) {
+        promptSysDirty = true;
+      }
+      next.rawPassthrough[section] = null;
+      if (promptDialog && promptDialog.mode === 'edit' && promptDialog.itemId === itemId) {
+        promptDialog = null;
+      }
+      const name = (removed?.name ?? '').trim() || CONSOLE_PROMPTS_UNTITLED_TEXT;
+      void persistPromptConfig(next, CONSOLE_PROMPTS_DELETED_PREFIX + name);
+    };
+    runWithPromptPassthroughGuard(section, apply);
+  };
+
+  const togglePromptReference = (
+    source: TailRefSource,
+    itemId: string,
+  ): void => {
+    if (isPromptEditingLocked()) return;
+    const next = clonePromptConfig(promptConfigOrEmpty());
+    const index = next.tail.refs.findIndex(
+      (ref) => ref.source === source && ref.itemId === itemId,
+    );
+    if (index >= 0) next.tail.refs.splice(index, 1);
+    else next.tail.refs.push({ source, itemId, style: 'anchor' });
+    void persistPromptConfig(next);
+  };
+
+  const togglePromptRefStyle = (
+    source: TailRefSource,
+    itemId: string,
+  ): void => {
+    if (isPromptEditingLocked()) return;
+    const next = clonePromptConfig(promptConfigOrEmpty());
+    const ref = next.tail.refs.find(
+      (entry: TailPromptRef) => entry.source === source && entry.itemId === itemId,
+    );
+    if (!ref) return;
+    ref.style = ref.style === 'anchor' ? 'full' : 'anchor';
+    void persistPromptConfig(next);
+  };
+
+  const pickPromptTailMode = (mode: TailTriggerMode): void => {
+    if (isPromptEditingLocked()) return;
+    const next = clonePromptConfig(promptConfigOrEmpty());
+    if (next.tail.mode === mode) return;
+    next.tail.mode = mode;
+    if (mode === 'interval') {
+      const current = next.tail.intervalTurns;
+      next.tail.intervalTurns = Math.min(
+        TAIL_INTERVAL_MAX,
+        Math.max(TAIL_INTERVAL_MIN, current),
+      );
+    }
+    void persistPromptConfig(next);
+  };
+
+  /**
+   * 切换「同时重灌酒馆完整预设」并立即保存。
+   *
+   * 走既有 {@link persistPromptConfig}：乐观更新 + 立即调用 savePromptLayers，
+   * 服务端拒绝时整体回滚并 toast 可读提示。
+   */
+  const togglePromptTailFullPreset = (): void => {
+    if (disposed || isPromptEditingLocked()) return;
+    const next = clonePromptConfig(promptConfigOrEmpty());
+    next.tail.includeFullPreset = next.tail.includeFullPreset !== true;
+    void persistPromptConfig(next);
+  };
+
+  const updatePromptInterval = (value: unknown): void => {
+    if (isPromptEditingLocked()) return;
+    const numeric = Number(value);
+    const clamped = Number.isFinite(numeric)
+      ? Math.min(TAIL_INTERVAL_MAX, Math.max(TAIL_INTERVAL_MIN, Math.trunc(numeric)))
+      : TAIL_INTERVAL_DEFAULT;
+    const next = clonePromptConfig(promptConfigOrEmpty());
+    if (next.tail.intervalTurns === clamped) return;
+    next.tail.intervalTurns = clamped;
+    void persistPromptConfig(next);
+  };
+
+  /* ---------------- 「丢弃未识别内容」原地二次确认 ---------------- */
+
+  const clearPromptDiscardArm = (): void => {
+    promptDiscardArmedSection = null;
+    if (promptDiscardTimer !== null) {
+      clearTimeout(promptDiscardTimer);
+      promptDiscardTimer = null;
+    }
+  };
+
+  const onPromptDiscardClick = (section: PromptLayerSection): void => {
+    if (disposed) return;
+    if (promptDiscardArmedSection === section) {
+      clearPromptDiscardArm();
+      const next = discardRawPassthrough(promptConfigOrEmpty(), section);
+      // 只有「确有活跃 ACP 会话」时才乐观点亮换新提示：
+      // 大厅 / 首轮未发 / 服务端明确说不需要刷新的场景一律不亮。
+      if (section === 'systemPrompt' && canPromptPromptSessionRefresh()) {
+        promptSysDirty = true;
+      }
+      void persistPromptConfig(next, CONSOLE_PROMPTS_DISCARD_DONE_TEXT);
+      return;
+    }
+    clearPromptDiscardArm();
+    promptDiscardArmedSection = section;
+    promptDiscardTimer = setTimeout(() => {
+      promptDiscardTimer = null;
+      if (disposed) return;
+      promptDiscardArmedSection = null;
+      if (opened && activeTab === 'prompts') render();
+    }, CONSOLE_PROMPTS_DISCARD_WINDOW_MS);
+    render();
+  };
+
+  /* ---------------- 尾部「⚡ 下轮触发」（再次点击取消预约） ---------------- */
+
+  const triggerPromptTail = async (): Promise<void> => {
+    if (disposed || promptTailBusy) return;
+    const cancelling = promptTailPending === true;
+    if (!cancelling) {
+      const cfg = promptConfigOrEmpty();
+      const hasTailContent =
+        getEffectiveCompiled(cfg).tail.trim().length > 0 ||
+        cfg.tail.includeFullPreset === true;
+      if (!hasTailContent) {
+        promptNotice = { tone: 'error', text: CONSOLE_PROMPTS_TRIGGER_EMPTY_TEXT };
+        if (opened && activeTab === 'prompts') render();
+        return;
+      }
+    }
+    promptTailBusy = true;
+    promptNotice = null;
+    if (opened && activeTab === 'prompts') render();
+    let ok = false;
+    let pending = cancelling ? false : true;
+    let failure = '';
+    // 预约目标必须与当前编辑作用域对齐：具体对话 → 该对话；全局默认 → 当前活跃对话。
+    const chatKey =
+      promptScope === 'chat' && promptScopeChatKey
+        ? promptScopeChatKey
+        : resolveKeepAliveChatKey();
+    try {
+      if (client && typeof client.triggerPromptLayersTail === 'function') {
+        const result = await client.triggerPromptLayersTail({
+          ...(cancelling ? { cancel: true } : {}),
+          ...(chatKey ? { chatKey } : {}),
+        });
+        ok = result?.ok === true;
+        pending =
+          typeof result?.pendingManualTrigger === 'boolean'
+            ? result.pendingManualTrigger
+            : !cancelling;
+        failure = String((result as { error?: unknown })?.error ?? '').trim();
+      } else {
+        // 兼容旧客户端：直接复用既有「立刻保活」触发/取消链路。
+        const result = await requestKeepAliveNow({
+          chatKey,
+          ...(cancelling ? { cancel: true } : {}),
+        });
+        ok = result.ok === true;
+        pending =
+          typeof result.pending === 'boolean' ? result.pending : !cancelling;
+        failure = String(result.error ?? '').trim();
+      }
+    } catch (error) {
+      failure = readablePromptError(
+        error,
+        cancelling
+          ? CONSOLE_PROMPTS_TRIGGER_CANCEL_FAILED_TEXT
+          : CONSOLE_PROMPTS_TRIGGER_FAILED_TEXT,
+      );
+    }
+    if (disposed) return;
+    promptTailBusy = false;
+    if (ok) {
+      promptTailPending = pending === true;
+      promptNotice = {
+        tone: 'ok',
+        text: promptTailPending
+          ? CONSOLE_PROMPTS_TRIGGER_PENDING_NOTICE
+          : CONSOLE_PROMPTS_TRIGGER_CANCELLED_NOTICE,
+      };
+    } else {
+      const fallbackText = cancelling
+        ? CONSOLE_PROMPTS_TRIGGER_CANCEL_FAILED_TEXT
+        : CONSOLE_PROMPTS_TRIGGER_FAILED_TEXT;
+      promptNotice = {
+        tone: 'error',
+        text: /[一-龥]/.test(failure) ? failure : fallbackText,
+      };
+    }
+    if (opened && activeTab === 'prompts') render();
+  };
+
+  /* ---------------- 「↻ 刷新会话生效」 ---------------- */
+
+  const refreshPromptSession = async (): Promise<void> => {
+    if (disposed || promptRefreshing) return;
+    promptRefreshing = true;
+    if (opened && activeTab === 'prompts') render();
+    let ok = false;
+    let failure = '';
+    try {
+      if (client && typeof client.freshAcpSession === 'function') {
+        // 换新会话必须打到当前编辑作用域的对话，绝不误刷别的聊天。
+        const chatKey =
+          promptScope === 'chat' && promptScopeChatKey
+            ? promptScopeChatKey
+            : resolveKeepAliveChatKey();
+        const result = await client.freshAcpSession({
+          ...(chatKey ? { chatKey } : {}),
+          ...(selectedModel ? { model: selectedModel } : {}),
+        });
+        ok = result?.ok === true;
+        failure = String(result?.message ?? '').trim();
+      }
+    } catch (error) {
+      failure = readablePromptError(error, '');
+    }
+    if (disposed) return;
+    promptRefreshing = false;
+    if (ok) {
+      promptSysDirty = false;
+      promptNotice = { tone: 'ok', text: CONSOLE_PROMPTS_SESSION_REFRESHED_TEXT };
+    } else {
+      promptNotice = {
+        tone: 'error',
+        text: /[一-龥]/.test(failure)
+          ? failure
+          : CONSOLE_PROMPTS_SESSION_REFRESH_FAILED_TEXT,
+      };
+    }
+    if (opened && activeTab === 'prompts') render();
+  };
+
+  /* ---------------- 会话作用域：切换 / 开启定制 / 恢复跟随全局 ---------------- */
+
+  /** 解除「恢复跟随全局」的原地二次点击确认武装（超时 / 失焦 / 切作用域共用）。 */
+  const clearPromptScopeResetArm = (): void => {
+    promptScopeResetArmed = false;
+    if (promptScopeResetTimer !== null) {
+      clearTimeout(promptScopeResetTimer);
+      promptScopeResetTimer = null;
+    }
+  };
+
+  /**
+   * 切换当前编辑作用域并重新拉取对应配置。
+   *
+   * 红线：Raw 未保存草稿必须先过 {@link requestPromptLeave} 三按钮闸门；
+   * 放行后立即清空作用域相关的临时态（二次确认 / 弹窗 / 直通确认）再加载。
+   */
+  const applyPromptScopeSelection = (
+    nextScope: PromptLayersScope,
+    nextChatKey: string,
+  ): void => {
+    promptScope = nextScope;
+    promptScopeChatKey = nextScope === 'chat' ? nextChatKey : '';
+    // 先按「未定制」保守处理：等服务端回执确认后再放开可编辑态，
+    // 绝不让人在未确认的作用域里误写另一套规则。
+    promptScopeHasOverride = false;
+    promptScopeHasActiveSession = false;
+    promptScopeHasActiveSessionKnown = false;
+    // 旧作用域的脏标记绝不带进新作用域：等服务端回执重新判定。
+    promptSysDirty = false;
+    promptScopeUserPinned = true;
+    clearPromptScopeResetArm();
+    promptDialog = null;
+    promptPassthroughConfirm = null;
+    promptNotice = null;
+    promptLoadError = '';
+    if (promptRawTakeover) {
+      promptRawTakeover = false;
+      resetPromptRawDrafts();
+    }
+    void loadPromptLayers(true);
+  };
+
+  /** 顶部「编辑全局默认」：一键切回全局作用域（同样走未保存闸门）。 */
+  const switchPromptScopeToGlobal = (): void => {
+    if (disposed) return;
+    if (promptScope === 'global' && !promptScopeChatKey) return;
+    if (!requestPromptLeave(() => applyPromptScopeSelection('global', ''))) return;
+    applyPromptScopeSelection('global', '');
+  };
+
+  /** 下拉框切换：统一走未保存闸门，取消时下拉框必须还原回切换前的会话。 */
+  const onPromptScopeSelectChange = (node: HTMLSelectElement): void => {
+    if (disposed) return;
+    const raw = String(node?.value ?? '');
+    const nextScope: PromptLayersScope = raw.startsWith('chat:') ? 'chat' : 'global';
+    const nextChatKey = nextScope === 'chat' ? raw.slice('chat:'.length).trim() : '';
+    if (nextScope === promptScope && nextChatKey === promptScopeChatKey) return;
+    const previousValue = promptScopeSelectValue();
+    if (!requestPromptLeave(() => applyPromptScopeSelection(nextScope, nextChatKey))) {
+      // 取消：把下拉框（以及本轮重绘前的节点）还原回切换前的会话，绝不丢草稿。
+      try {
+        const live = doc.getElementById(
+          CONSOLE_PROMPTS_SCOPE_SELECT_ID,
+        ) as HTMLSelectElement | null;
+        if (live) live.value = previousValue;
+        if (node) node.value = previousValue;
+      } catch {
+        // 还原失败也不影响既有渲染：下拉框会按旧作用域状态重建。
+      }
+      if (opened && activeTab === 'prompts') render();
+      return;
+    }
+    applyPromptScopeSelection(nextScope, nextChatKey);
+  };
+
+  /**
+   * 开启 / 恢复当前对话的专属定制（`POST /ui/acp/prompt-layers/chat-override`）。
+   *
+   * 红线：失败一律就地提示并保持原状态；成功才采纳服务端回执并切换可编辑态。
+   */
+  const requestPromptScopeOverride = async (
+    action: 'enable' | 'reset',
+    copyFrom: 'global' | 'empty' = 'global',
+  ): Promise<void> => {
+    if (disposed || promptScopeBusy) return;
+    const chatKey = promptScope === 'chat' ? promptScopeChatKey : '';
+    if (!chatKey) return;
+    const label = promptScopeChatLabel(chatKey);
+    promptScopeBusy = true;
+    promptNotice = null;
+    if (opened && activeTab === 'prompts') render();
+    let payload: AcpPromptLayersApiPayload | null = null;
+    let failure = '';
+    try {
+      const updater =
+        client && typeof client.updatePromptLayersChatOverride === 'function'
+          ? client.updatePromptLayersChatOverride
+          : null;
+      if (!updater) throw new Error(CONSOLE_PROMPTS_SCOPE_FAILED_TEXT);
+      payload = await updater.call(client, {
+        action,
+        chatKey,
+        ...(action === 'enable' ? { copyFrom } : {}),
+        ...(label ? { label } : {}),
+      });
+    } catch (error) {
+      failure = readablePromptError(error, CONSOLE_PROMPTS_SCOPE_FAILED_TEXT);
+    }
+    if (disposed) return;
+    promptScopeBusy = false;
+    if (!payload) {
+      const text = /[一-龥]/.test(failure)
+        ? failure
+        : CONSOLE_PROMPTS_SCOPE_FAILED_TEXT;
+      promptNotice = { tone: 'error', text };
+      toast(text);
+      if (opened && activeTab === 'prompts') render();
+      return;
+    }
+    applyPromptPayload(payload);
+    // 请求已成功：作用域与定制态以本次动作的语义为准（服务端即为权威）。
+    promptScope = 'chat';
+    promptScopeChatKey = chatKey;
+    promptScopeMultiChatCapable = true;
+    promptScopeHasOverride = action === 'enable';
+    // 同步下拉候选的「★ 已定制」标记：服务端回执偶发不带 chatScopes 时也不陈旧。
+    const hasKnownOption = promptScopeOptions.some(
+      (option) => option.chatKey === chatKey,
+    );
+    if (hasKnownOption) {
+      promptScopeOptions = promptScopeOptions.map((option) =>
+        option.chatKey === chatKey
+          ? {
+              ...option,
+              hasOverride: promptScopeHasOverride,
+              hasActiveSession: promptScopeHasActiveSession,
+            }
+          : option,
+      );
+    } else {
+      promptScopeOptions = [
+        ...promptScopeOptions,
+        {
+          chatKey,
+          label: promptScopeChatLabel(chatKey),
+          hasOverride: promptScopeHasOverride,
+          isActive: chatKey === resolveKeepAliveChatKey(),
+          hasActiveSession: promptScopeHasActiveSession,
+        },
+      ];
+    }
+    promptScopeUserPinned = true;
+    clearPromptScopeResetArm();
+    promptRawTakeover = false;
+    promptNotice = {
+      tone: 'ok',
+      text:
+        action === 'enable'
+          ? CONSOLE_PROMPTS_SCOPE_ENABLED_NOTICE
+          : CONSOLE_PROMPTS_SCOPE_RESET_NOTICE,
+    };
+    if (opened && activeTab === 'prompts') render();
+  };
+
+  /** 「恢复跟随全局」：第 1 次点击只武装，5 秒内再次点击才真正提交。 */
+  const onPromptScopeResetClick = (): void => {
+    if (disposed || promptScopeBusy) return;
+    if (!promptScopeResetArmed) {
+      clearPromptScopeResetArm();
+      promptScopeResetArmed = true;
+      promptScopeResetTimer = setTimeout(() => {
+        promptScopeResetTimer = null;
+        if (disposed) return;
+        promptScopeResetArmed = false;
+        if (opened && activeTab === 'prompts') render();
+      }, CONSOLE_PROMPTS_DISCARD_WINDOW_MS);
+      render();
+      return;
+    }
+    clearPromptScopeResetArm();
+    void requestPromptScopeOverride('reset');
+  };
+
+  /* ---------------- Raw：自由编辑 / 实时检测 / 保存 ---------------- */
+
+  /** 进入自由编辑：以「实际生效文本」为基线，绝不从结构化条目重新猜。 */
+  const enterPromptRawEdit = (): void => {
+    // 跟随全局默认时为只读预览：绝不允许在这里改到全局规则。
+    if (isPromptEditingLocked()) return;
+    resetPromptRawDrafts();
+    promptRawTakeover = true;
+    promptRawNotice = null;
+    promptView = 'raw';
+  };
+
+  const setPromptRawNotice = (tone: 'ok' | 'error', text: string): void => {
+    promptRawNotice = { tone, text };
+    syncPromptRawLiveNodes();
+  };
+
+  /**
+   * 就地刷新 Raw 视图的实时反馈（字节数 / 未识别徽章 / 状态标签 / 保存按钮）。
+   *
+   * 红线：只写 textContent 与 class / 属性，绝不重建 textarea，绝不打断输入。
+   */
+  const syncPromptRawLiveNodes = (): void => {
+    const cfg = promptConfigOrEmpty();
+    for (const section of PROMPT_SECTIONS) {
+      const value = promptRawDraft[section];
+      const bytes = utf8ByteLength(value);
+      const label = promptRawByteNodes[section];
+      if (label) {
+        label.textContent =
+          section === 'agents'
+            ? formatPromptAgentsBytes(bytes)
+            : formatPromptBytes(bytes);
+        label.classList.toggle(
+          'is-over',
+          section === 'agents' && bytes > AGENTS_MD_MAX_BYTES,
+        );
+      }
+      const badge = promptRawUnrecNodes[section];
+      if (badge) {
+        const info = detectRawUnrecognized(section, value, cfg);
+        badge.textContent = CONSOLE_PROMPTS_RAW_UNRECOGNIZED_TEXT;
+        badge.classList.toggle('agy-hidden', info.hasUnrecognized !== true);
+        badge.dataset.strayCount = String(info.strayCount);
+      }
+    }
+    if (promptRawStatusNode) {
+      const dirty = isPromptRawDirty();
+      promptRawStatusNode.textContent = !promptRawTakeover
+        ? CONSOLE_PROMPTS_RAW_STATUS_READONLY_TEXT
+        : dirty
+          ? CONSOLE_PROMPTS_RAW_STATUS_DIRTY_TEXT
+          : CONSOLE_PROMPTS_RAW_STATUS_FREE_TEXT;
+      promptRawStatusNode.classList.toggle('is-dirty', dirty);
+      promptRawStatusNode.classList.toggle(
+        'is-free',
+        promptRawTakeover && !dirty,
+      );
+    }
+    if (promptRawSaveNode) {
+      promptRawSaveNode.hidden = !promptRawTakeover;
+      promptRawSaveNode.disabled = promptSaving;
+      promptRawSaveNode.textContent = promptSaving
+        ? CONSOLE_PROMPTS_RAW_SAVE_BUSY_TEXT
+        : CONSOLE_PROMPTS_RAW_SAVE_TEXT;
+    }
+    if (promptRawNoticeNode) {
+      promptRawNoticeNode.textContent = promptRawNotice ? promptRawNotice.text : '';
+      promptRawNoticeNode.classList.toggle('agy-hidden', !promptRawNotice);
+      promptRawNoticeNode.classList.toggle(
+        'is-error',
+        promptRawNotice?.tone === 'error',
+      );
+    }
+  };
+
+  const onPromptRawInput = (
+    section: PromptLayerSection,
+    value: unknown,
+  ): void => {
+    if (!promptRawTakeover) return;
+    promptRawDraft[section] = String(value ?? '');
+    syncPromptRawLiveNodes();
+  };
+
+  /**
+   * 把三区 Raw 草稿回写为结构化配置并同步保存（含 24,000 B 硬校验）。
+   *
+   * @returns true 表示已成功保存到服务端。
+   */
+  const commitPromptRawDraft = async (): Promise<boolean> => {
+    if (disposed || isPromptEditingLocked()) return false;
+    const agentsBytes = utf8ByteLength(promptRawDraft.agents);
+    if (agentsBytes > AGENTS_MD_MAX_BYTES) {
+      setPromptRawNotice('error', CONSOLE_PROMPTS_TOO_LARGE_TEXT);
+      return false;
+    }
+    const rawInputs = {
+      agents: promptRawDraft.agents,
+      systemPrompt: promptRawDraft.systemPrompt,
+      tail: promptRawDraft.tail,
+    };
+    const currentCfg = promptConfigOrEmpty();
+    const beforeSystemPrompt = getEffectiveCompiled(currentCfg).systemPrompt;
+    const next = applyRawEdits(currentCfg, rawInputs);
+    const validation = validatePromptLayersConfig(next);
+    if (!validation.ok) {
+      setPromptRawNotice(
+        'error',
+        validation.code === 'AGENTS_MD_TOO_LARGE'
+          ? CONSOLE_PROMPTS_TOO_LARGE_TEXT
+          : validation.message,
+      );
+      return false;
+    }
+    // 仅当 systemPrompt 实际生效文本变化、且确有活跃 ACP 会话时才标记脏
+    //（最终一律由服务端回执精确对齐，绝不盲目点亮换新提示）。
+    if (
+      getEffectiveCompiled(next).systemPrompt !== beforeSystemPrompt &&
+      canPromptPromptSessionRefresh()
+    ) {
+      promptSysDirty = true;
+    }
+    return persistPromptConfig(next, CONSOLE_PROMPTS_RAW_SAVED_TEXT);
+  };
+
+  const savePromptRaw = async (): Promise<void> => {
+    if (disposed || promptSaving || isPromptEditingLocked()) return;
+    const saved = await commitPromptRawDraft();
+    if (disposed || !saved) return;
+    promptRawTakeover = true;
+    promptRawNotice = { tone: 'ok', text: CONSOLE_PROMPTS_RAW_SAVED_TEXT };
+    syncPromptRawLiveNodes();
+  };
+
+  /* ---------------- Raw 未保存离开拦截 ---------------- */
+
+  const resolvePromptUnsaved = (choice: 'cancel' | 'discard' | 'save'): void => {
+    if (disposed) return;
+    if (choice === 'cancel') {
+      promptUnsavedOpen = false;
+      promptUnsavedError = '';
+      promptPendingLeave = null;
+      render();
+      return;
+    }
+    if (choice === 'discard') {
+      promptRawTakeover = false;
+      resetPromptRawDrafts();
+      promptUnsavedOpen = false;
+      promptUnsavedError = '';
+      const action = promptPendingLeave;
+      promptPendingLeave = null;
+      render();
+      if (action) action();
+      return;
+    }
+    void (async () => {
+      const saved = await commitPromptRawDraft();
+      if (disposed) return;
+      if (!saved) {
+        promptUnsavedError =
+          promptRawNotice?.text ?? CONSOLE_PROMPTS_TOO_LARGE_TEXT;
+        render();
+        return;
+      }
+      promptRawTakeover = false;
+      resetPromptRawDrafts();
+      promptUnsavedOpen = false;
+      promptUnsavedError = '';
+      const action = promptPendingLeave;
+      promptPendingLeave = null;
+      render();
+      if (action) action();
+    })();
+  };
+
+  /**
+   * 离开「提示词编排」前统一闸门。
+   *
+   * - 不在 Raw 自由编辑：直接放行；
+   * - 自由编辑但没有任何改动：静默退出自由编辑并放行（绝不弹窗）；
+   * - 自由编辑且有未保存改动：弹出控制台风格三按钮确认框并返回 false，交由
+   *   人类裁决，由确认框在结束后继续原本的切换 / 离开动作。
+   */
+  const requestPromptLeave = (proceed: () => void): boolean => {
+    if (activeTab !== 'prompts') return true;
+    if (promptView !== 'raw' || !promptRawTakeover) {
+      closePromptInfo();
+      return true;
+    }
+    if (!isPromptRawDirty()) {
+      promptRawTakeover = false;
+      resetPromptRawDrafts();
+      closePromptInfo();
+      return true;
+    }
+    promptDialog = null;
+    promptUnsavedOpen = true;
+    promptUnsavedError = '';
+    promptPendingLeave = proceed;
+    closePromptInfo();
+    render();
+    return false;
+  };
+
+  const togglePromptRawTakeover = (): void => {
+    if (disposed) return;
+    if (isPromptEditingLocked()) return;
+    if (!promptRawTakeover) {
+      enterPromptRawEdit();
+      render();
+      return;
+    }
+    if (isPromptRawDirty()) {
+      promptPendingLeave = () => {
+        promptRawTakeover = false;
+        resetPromptRawDrafts();
+        render();
+      };
+      promptUnsavedOpen = true;
+      promptUnsavedError = '';
+      render();
+      return;
+    }
+    promptRawTakeover = false;
+    resetPromptRawDrafts();
+    render();
+  };
+
+  const setPromptView = (view: ConsolePromptsView): void => {
+    if (disposed || view === promptView) return;
+    closePromptInfo();
+    if (view === 'blocks') {
+      if (
+        !requestPromptLeave(() => {
+          promptRawTakeover = false;
+          resetPromptRawDrafts();
+          promptView = 'blocks';
+          render();
+        })
+      ) {
+        return;
+      }
+      promptRawTakeover = false;
+      resetPromptRawDrafts();
+      promptView = 'blocks';
+      render();
+      return;
+    }
+    // 点顶部 Raw：统一展示实际生效文本，默认只读。
+    promptView = 'raw';
+    if (!promptRawTakeover) resetPromptRawDrafts();
+    render();
+  };
+
+  /** 「去 Raw 检查」：直达 Raw 并自动解锁自由编辑，滚动聚焦对应分区。 */
+  const jumpToPromptRawCheck = (section: PromptLayerSection): void => {
+    if (disposed || isPromptEditingLocked()) return;
+    closePromptInfo();
+    enterPromptRawEdit();
+    render();
+    try {
+      const host = doc.getElementById('agy-console-prompt-raw-' + section);
+      (host as unknown as { scrollIntoView?: (options?: unknown) => void })
+        ?.scrollIntoView?.({ block: 'center' });
+      const area = host?.querySelector?.(
+        '.agy-console-prompt-raw-textarea',
+      ) as unknown as { focus?: () => void } | null;
+      area?.focus?.();
+    } catch {
+      // 滚动 / 聚焦失败绝不影响主链路。
+    }
+  };
+
+  /* ---------------- 第 5 页签：无边框 ⓘ 气泡 ---------------- */
+
+  const clearPromptInfoTimers = (): void => {
+    if (promptInfoOpenTimer !== null) {
+      clearTimeout(promptInfoOpenTimer);
+      promptInfoOpenTimer = null;
+    }
+    if (promptInfoCloseTimer !== null) {
+      clearTimeout(promptInfoCloseTimer);
+      promptInfoCloseTimer = null;
+    }
+  };
+
+  const syncPromptInfoButtons = (): void => {
+    for (const section of PROMPT_SECTIONS) {
+      const node = promptInfoAnchorNodes[section];
+      if (!node) continue;
+      node.classList.toggle(
+        'is-pinned',
+        promptInfoPinned && promptInfoKey === section,
+      );
+      node.classList.toggle(
+        'is-open',
+        !promptInfoPinned && promptInfoKey === section,
+      );
+    }
+  };
+
+  /** 就地按锚点矩形定位气泡（无矩形环境自动退回 CSS 定位）。 */
+  const positionPromptInfo = (anchor: HTMLElement | null): void => {
+    try {
+      const rect = (
+        anchor as unknown as {
+          getBoundingClientRect?: () => {
+            top: number;
+            left: number;
+            width: number;
+            height: number;
+            bottom: number;
+          };
+        }
+      )?.getBoundingClientRect?.();
+      if (!rect || !Number.isFinite(rect.bottom)) return;
+      const view = readViewport();
+      const width = 264;
+      const height = 92;
+      let top = rect.bottom + 8;
+      if (top + height > view.height - 12) {
+        top = Math.max(12, rect.top - height - 8);
+      }
+      let left = rect.left + rect.width / 2 - width / 2;
+      left = Math.max(12, Math.min(view.width - width - 12, left));
+      promptInfoPopover.style.top = top + 'px';
+      promptInfoPopover.style.left = left + 'px';
+    } catch {
+      // 无矩形环境（单测 / 极老宿主）保持 CSS 默认定位。
+    }
+  };
+
+  const openPromptInfo = (
+    section: PromptLayerSection,
+    anchor: HTMLElement | null,
+    pinned: boolean,
+  ): void => {
+    const lines = CONSOLE_PROMPTS_INFO_DOCS[section];
+    if (!lines || lines.length === 0) return;
+    promptInfoKey = section;
+    promptInfoPinned = pinned === true;
+    promptInfoBody.replaceChildren(
+      ...lines.map((line) =>
+        createNode(doc, 'div', 'agy-console-prompt-popover-line', line),
+      ),
+    );
+    promptInfoPopover.classList.remove('agy-hidden');
+    positionPromptInfo(anchor);
+    syncPromptInfoButtons();
+  };
+
+  const closePromptInfo = (): void => {
+    clearPromptInfoTimers();
+    promptInfoKey = null;
+    promptInfoPinned = false;
+    promptInfoPopover.classList.add('agy-hidden');
+    syncPromptInfoButtons();
+  };
+
+  const onPromptInfoEnter = (
+    section: PromptLayerSection,
+    anchor: HTMLElement | null,
+  ): void => {
+    clearPromptInfoTimers();
+    // 已固定同一枚：保持不动；已固定其它说明：绝不抢焦。
+    if (promptInfoPinned) return;
+    promptInfoOpenTimer = setTimeout(() => {
+      promptInfoOpenTimer = null;
+      if (disposed || promptInfoPinned) return;
+      openPromptInfo(section, anchor, false);
+    }, CONSOLE_PROMPTS_INFO_HOVER_OPEN_MS);
+  };
+
+  const onPromptInfoLeave = (): void => {
+    if (promptInfoOpenTimer !== null) {
+      clearTimeout(promptInfoOpenTimer);
+      promptInfoOpenTimer = null;
+    }
+    if (promptInfoPinned) return;
+    promptInfoCloseTimer = setTimeout(() => {
+      promptInfoCloseTimer = null;
+      if (disposed || promptInfoPinned) return;
+      closePromptInfo();
+    }, CONSOLE_PROMPTS_INFO_HOVER_CLOSE_MS);
+  };
+
+  const onPromptInfoClick = (
+    section: PromptLayerSection,
+    anchor: HTMLElement | null,
+  ): void => {
+    clearPromptInfoTimers();
+    if (promptInfoPinned && promptInfoKey === section) {
+      closePromptInfo();
+      return;
+    }
+    openPromptInfo(section, anchor, true);
+  };
+
+  // 气泡自身同样参与悬停：移入不关、移出 180ms 收起（固定态忽略）。
+  attach(promptInfoPopover as unknown as EventTargetLike, 'mouseenter', () => {
+    if (promptInfoCloseTimer !== null) {
+      clearTimeout(promptInfoCloseTimer);
+      promptInfoCloseTimer = null;
+    }
+  });
+  attach(promptInfoPopover as unknown as EventTargetLike, 'mouseleave', () => {
+    if (promptInfoPinned) return;
+    promptInfoCloseTimer = setTimeout(() => {
+      promptInfoCloseTimer = null;
+      if (disposed || promptInfoPinned) return;
+      closePromptInfo();
+    }, CONSOLE_PROMPTS_INFO_HOVER_CLOSE_MS);
+  });
+
+  /**
+   * 空白处点击关闭气泡（固定态同样关闭，与原型一致）。
+   *
+   * 兼容性红线：真实 DOM 里点击矢量图标时 `event.target` 是 SVG 子节点，
+   * 因此一律沿父链向上找「ⓘ 按钮」，绝不用 className 字符串匹配。
+   */
+  const onPromptDocumentClick = (event: any): void => {
+    if (disposed) return;
+    if (!promptInfoKey) return;
+    const target = event?.target ?? null;
+    try {
+      if (target && promptInfoPopover.contains?.(target)) return;
+    } catch {
+      // contains 不可用：按外部点击处理。
+    }
+    let node: any = target;
+    let guard = 0;
+    while (node && guard < 12) {
+      if (
+        node.getAttribute?.('data-agy-action') === CONSOLE_PROMPTS_ACTIONS.info
+      ) {
+        return;
+      }
+      node = node.parentElement ?? null;
+      guard += 1;
+    }
+    closePromptInfo();
+  };
+  attach(doc as unknown as EventTargetLike, 'click', onPromptDocumentClick);
+
+  const renderPromptInfoButton = (section: PromptLayerSection): HTMLElement => {
+    const button = createButton(doc, 'agy-console-info-btn', '');
+    button.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.info);
+    button.setAttribute('data-info-key', section);
+    button.setAttribute(
+      'aria-label',
+      promptSectionName(section) + ' 说明',
+    );
+    setMarkup(button, CONSOLE_PROMPTS_INFO_ICON_SVG);
+    button.classList.toggle(
+      'is-pinned',
+      promptInfoPinned && promptInfoKey === section,
+    );
+    button.classList.toggle(
+      'is-open',
+      !promptInfoPinned && promptInfoKey === section,
+    );
+    button.addEventListener('mouseenter', (event: any) => {
+      onPromptInfoEnter(section, (event?.currentTarget ?? button) as HTMLElement);
+    });
+    button.addEventListener('mouseleave', () => onPromptInfoLeave());
+    button.addEventListener('click', (event: any) => {
+      event?.stopPropagation?.();
+      onPromptInfoClick(section, (event?.currentTarget ?? button) as HTMLElement);
+    });
+    promptInfoAnchorNodes[section] = button;
+    return button;
+  };
+
+  /* ---------------- 第 5 页签：添加 / 编辑弹窗 + 未保存确认框 ---------------- */
+
+  /** 当前弹窗草稿对 AGENTS.md 实际体积的贡献（含本次未保存输入）。 */
+  const promptDialogAgentsBytes = (dialog: {
+    mode: 'add' | 'edit';
+    section: PromptLayerSection;
+    itemId: string;
+    name: string;
+    content: string;
+  }): number => {
+    const cfg = promptConfigOrEmpty();
+    const items: PromptLayerItem[] = cfg.agents.map((item) => ({ ...item }));
+    if (dialog.mode === 'add') {
+      items.push({
+        id: '__prompt_dialog_draft__',
+        name: dialog.name.trim() || CONSOLE_PROMPTS_UNTITLED_TEXT,
+        content: dialog.content,
+        enabled: true,
+      });
+    } else {
+      const target = items.find((item) => item.id === dialog.itemId);
+      if (target) {
+        target.name = dialog.name;
+        target.content = dialog.content;
+      }
+    }
+    return utf8ByteLength(compileHeadItems(items));
+  };
+
+  const formatPromptDialogCount = (dialog: {
+    mode: 'add' | 'edit';
+    section: PromptLayerSection;
+    itemId: string;
+    name: string;
+    content: string;
+  }): string =>
+    dialog.section === 'agents'
+      ? formatPromptAgentsBytes(promptDialogAgentsBytes(dialog))
+      : formatPromptBytes(utf8ByteLength(dialog.content));
+
+  const syncPromptDialogCount = (): void => {
+    if (!promptDialog) return;
+    if (promptDialogCountNode) {
+      promptDialogCountNode.textContent = formatPromptDialogCount(promptDialog);
+      promptDialogCountNode.classList.toggle(
+        'is-over',
+        promptDialog.section === 'agents' &&
+          promptDialogAgentsBytes(promptDialog) > AGENTS_MD_MAX_BYTES,
+      );
+    }
+    if (promptDialogErrorNode && promptDialog.error) {
+      promptDialogErrorNode.textContent = promptDialog.error;
+    }
+  };
+
+  const renderPromptDialogCard = (dialog: {
+    mode: 'add' | 'edit';
+    section: PromptLayerSection;
+    itemId: string;
+    name: string;
+    content: string;
+    error: string;
+  }): HTMLElement => {
+    const card = createNode(doc, 'div', 'agy-console-prompt-dialog');
+    card.setAttribute('role', 'dialog');
+    card.dataset.promptDialog = dialog.mode;
+    card.dataset.promptSection = dialog.section;
+    card.append(
+      createNode(
+        doc,
+        'div',
+        'agy-console-prompt-dialog-title',
+        dialog.mode === 'add'
+          ? CONSOLE_PROMPTS_DIALOG_ADD_TITLE
+          : CONSOLE_PROMPTS_DIALOG_EDIT_TITLE,
+      ),
+      createNode(
+        doc,
+        'div',
+        'agy-console-prompt-dialog-section',
+        promptSectionName(dialog.section),
+      ),
+    );
+
+    const nameInput = createNode(doc, 'input', 'agy-console-prompt-dialog-input');
+    nameInput.id = CONSOLE_PROMPTS_DIALOG_NAME_ID;
+    nameInput.type = 'text';
+    nameInput.value = dialog.name;
+    nameInput.placeholder = CONSOLE_PROMPTS_NAME_PLACEHOLDER;
+    nameInput.setAttribute('aria-label', CONSOLE_PROMPTS_NAME_PLACEHOLDER);
+    nameInput.addEventListener('input', () => {
+      if (!promptDialog) return;
+      promptDialog.name = String(nameInput.value ?? '');
+      syncPromptDialogCount();
+    });
+    card.append(nameInput);
+
+    const contentInput = createNode(
+      doc,
+      'textarea',
+      'agy-console-prompt-dialog-textarea',
+    );
+    contentInput.id = CONSOLE_PROMPTS_DIALOG_CONTENT_ID;
+    contentInput.rows = 5;
+    contentInput.value = dialog.content;
+    contentInput.placeholder = CONSOLE_PROMPTS_CONTENT_PLACEHOLDER;
+    contentInput.setAttribute('aria-label', CONSOLE_PROMPTS_CONTENT_PLACEHOLDER);
+    contentInput.addEventListener('input', () => {
+      if (!promptDialog) return;
+      promptDialog.content = String(contentInput.value ?? '');
+      syncPromptDialogCount();
+    });
+    card.append(contentInput);
+
+    const count = createNode(
+      doc,
+      'div',
+      'agy-console-prompt-dialog-count' +
+        (dialog.section === 'agents' &&
+        promptDialogAgentsBytes(dialog) > AGENTS_MD_MAX_BYTES
+          ? ' is-over'
+          : ''),
+      formatPromptDialogCount(dialog),
+    );
+    promptDialogCountNode = count;
+    card.append(count);
+
+    const error = createNode(
+      doc,
+      'div',
+      'agy-console-prompt-dialog-error' + (dialog.error ? '' : ' agy-hidden'),
+      dialog.error,
+    );
+    promptDialogErrorNode = error;
+    card.append(error);
+
+    const actions = createNode(doc, 'div', 'agy-console-prompt-dialog-actions');
+    const cancel = createButton(
+      doc,
+      'agy-console-btn',
+      CONSOLE_PROMPTS_DIALOG_CANCEL_TEXT,
+    );
+    cancel.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.dialogCancel);
+    cancel.addEventListener('click', () => {
+      if (disposed) return;
+      promptDialog = null;
+      promptDialogCountNode = null;
+      promptDialogErrorNode = null;
+      render();
+    });
+    const save = createButton(
+      doc,
+      'agy-console-btn is-primary',
+      CONSOLE_PROMPTS_DIALOG_SAVE_TEXT,
+    );
+    save.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.dialogSave);
+    save.disabled = promptSaving;
+    save.addEventListener('click', () => {
+      if (disposed || promptSaving) return;
+      savePromptDialog();
+    });
+    actions.append(cancel, save);
+    card.append(actions);
+    return card;
+  };
+
+  const renderPromptUnsavedCard = (): HTMLElement => {
+    const card = createNode(
+      doc,
+      'div',
+      'agy-console-prompt-dialog agy-console-prompt-unsaved',
+    );
+    card.setAttribute('role', 'dialog');
+    card.append(
+      createNode(
+        doc,
+        'div',
+        'agy-console-prompt-dialog-title',
+        CONSOLE_PROMPTS_UNSAVED_TITLE,
+      ),
+      createNode(
+        doc,
+        'div',
+        'agy-console-prompt-dialog-text',
+        CONSOLE_PROMPTS_UNSAVED_TEXT,
+      ),
+    );
+    if (promptUnsavedError) {
+      card.append(
+        createNode(
+          doc,
+          'div',
+          'agy-console-prompt-dialog-error',
+          promptUnsavedError,
+        ),
+      );
+    }
+    const actions = createNode(doc, 'div', 'agy-console-prompt-dialog-actions');
+    const cancel = createButton(
+      doc,
+      'agy-console-btn',
+      CONSOLE_PROMPTS_UNSAVED_CANCEL_TEXT,
+    );
+    cancel.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.unsavedCancel);
+    cancel.addEventListener('click', () => {
+      if (disposed) return;
+      resolvePromptUnsaved('cancel');
+    });
+    const discard = createButton(
+      doc,
+      'agy-console-btn agy-console-prompt-danger',
+      CONSOLE_PROMPTS_UNSAVED_DISCARD_TEXT,
+    );
+    discard.setAttribute(
+      'data-agy-action',
+      CONSOLE_PROMPTS_ACTIONS.unsavedDiscard,
+    );
+    discard.addEventListener('click', () => {
+      if (disposed) return;
+      resolvePromptUnsaved('discard');
+    });
+    const save = createButton(
+      doc,
+      'agy-console-btn is-primary',
+      CONSOLE_PROMPTS_UNSAVED_SAVE_TEXT,
+    );
+    save.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.unsavedSave);
+    save.disabled = promptSaving;
+    save.addEventListener('click', () => {
+      if (disposed || promptSaving) return;
+      resolvePromptUnsaved('save');
+    });
+    actions.append(cancel, discard, save);
+    card.append(actions);
+    return card;
+  };
+
+  const renderPromptPassthroughConfirmCard = (confirm: {
+    section: PromptLayerSection;
+    apply: () => void;
+  }): HTMLElement => {
+    const card = createNode(
+      doc,
+      'div',
+      'agy-console-prompt-dialog agy-console-prompt-passthrough-confirm',
+    );
+    card.setAttribute('role', 'dialog');
+    card.dataset.promptSection = confirm.section;
+    card.append(
+      createNode(
+        doc,
+        'div',
+        'agy-console-prompt-dialog-title',
+        CONSOLE_PROMPTS_PASSTHROUGH_CONFIRM_TITLE,
+      ),
+      createNode(
+        doc,
+        'div',
+        'agy-console-prompt-dialog-text',
+        '「' +
+          promptSectionName(confirm.section) +
+          '」当前包含未识别的游离内容，继续此操作会将其清理并按编辑器条目重新保存。',
+      ),
+    );
+    const actions = createNode(doc, 'div', 'agy-console-prompt-dialog-actions');
+    const cancel = createButton(
+      doc,
+      'agy-console-btn',
+      CONSOLE_PROMPTS_PASSTHROUGH_CONFIRM_CANCEL_TEXT,
+    );
+    cancel.setAttribute(
+      'data-agy-action',
+      CONSOLE_PROMPTS_ACTIONS.passthroughCancel,
+    );
+    cancel.addEventListener('click', () => {
+      if (disposed) return;
+      promptPassthroughConfirm = null;
+      render();
+    });
+    const jump = createButton(
+      doc,
+      'agy-console-btn',
+      CONSOLE_PROMPTS_PASSTHROUGH_CONFIRM_JUMP_TEXT,
+    );
+    jump.setAttribute(
+      'data-agy-action',
+      CONSOLE_PROMPTS_ACTIONS.passthroughJump,
+    );
+    jump.addEventListener('click', () => {
+      if (disposed) return;
+      const targetSection = confirm.section;
+      promptPassthroughConfirm = null;
+      promptDialog = null;
+      jumpToPromptRawCheck(targetSection);
+    });
+    const ok = createButton(
+      doc,
+      'agy-console-btn agy-console-prompt-danger',
+      CONSOLE_PROMPTS_PASSTHROUGH_CONFIRM_OK_TEXT,
+    );
+    ok.setAttribute(
+      'data-agy-action',
+      CONSOLE_PROMPTS_ACTIONS.passthroughConfirm,
+    );
+    ok.disabled = promptSaving;
+    ok.addEventListener('click', () => {
+      if (disposed || promptSaving) return;
+      const run = confirm.apply;
+      promptPassthroughConfirm = null;
+      run();
+    });
+    actions.append(cancel, jump, ok);
+    card.append(actions);
+    return card;
+  };
+
+  const renderPromptOverlay = (): void => {
+    promptDialogCountNode = null;
+    promptDialogErrorNode = null;
+    promptOverlay.replaceChildren();
+    const dialog = promptDialog;
+    const unsaved = promptUnsavedOpen;
+    const passthrough = promptPassthroughConfirm;
+    const visible = Boolean(passthrough) || Boolean(dialog) || unsaved;
+    promptOverlay.classList.toggle('agy-hidden', !visible);
+    promptOverlay.dataset.open = visible ? 'true' : 'false';
+    if (!visible) return;
+    promptOverlay.append(
+      createNode(doc, 'div', 'agy-console-prompt-scrim'),
+    );
+    if (passthrough) {
+      promptOverlay.append(renderPromptPassthroughConfirmCard(passthrough));
+    } else if (unsaved) {
+      promptOverlay.append(renderPromptUnsavedCard());
+    } else if (dialog) {
+      promptOverlay.append(renderPromptDialogCard(dialog));
+    }
+  };
+
+  const openPromptDialog = (
+    mode: 'add' | 'edit',
+    section: PromptLayerSection,
+    itemId = '',
+  ): void => {
+    if (disposed || isPromptEditingLocked()) return;
+    closePromptInfo();
+    const item =
+      mode === 'edit'
+        ? promptItems(section).find((entry) => entry.id === itemId) ?? null
+        : null;
+    if (mode === 'edit' && !item) return;
+    promptUnsavedOpen = false;
+    promptUnsavedError = '';
+    promptDialog = {
+      mode,
+      section,
+      itemId: mode === 'edit' ? itemId : '',
+      name: item ? item.name : '',
+      content: item ? item.content : '',
+      error: '',
+    };
+    render();
+    try {
+      const target = doc.getElementById(
+        CONSOLE_PROMPTS_DIALOG_NAME_ID,
+      ) as unknown as { focus?: () => void } | null;
+      target?.focus?.();
+    } catch {
+      // 聚焦失败绝不影响弹窗渲染。
+    }
+  };
+
+  const savePromptDialog = (): void => {
+    const dialog = promptDialog;
+    if (!dialog || disposed) return;
+    const name = dialog.name.trim();
+    const content = dialog.content.trim();
+    if (!name || !content) {
+      dialog.error = CONSOLE_PROMPTS_REQUIRED_TEXT;
+      if (promptDialogErrorNode) {
+        promptDialogErrorNode.textContent = dialog.error;
+        promptDialogErrorNode.classList.remove('agy-hidden');
+      }
+      return;
+    }
+    const next = clonePromptConfig(promptConfigOrEmpty());
+    const list =
+      dialog.section === 'agents'
+        ? next.agents
+        : dialog.section === 'systemPrompt'
+          ? next.systemPrompt
+          : next.tail.ownItems;
+    if (dialog.mode === 'add') {
+      promptItemSeq += 1;
+      list.push({
+        id:
+          dialog.section.slice(0, 2) +
+          '-' +
+          Date.now().toString(36) +
+          '-' +
+          String(promptItemSeq),
+        name,
+        content,
+        enabled: true,
+      });
+    } else {
+      const item = list.find((entry) => entry.id === dialog.itemId);
+      if (!item) {
+        promptDialog = null;
+        render();
+        return;
+      }
+      item.name = name;
+      item.content = content;
+    }
+    // AGENTS.md 24,000 B 硬校验：超限一律拦阻保存并就地提示。
+    if (
+      dialog.section === 'agents' &&
+      utf8ByteLength(compileHeadItems(next.agents)) > AGENTS_MD_MAX_BYTES
+    ) {
+      dialog.error = CONSOLE_PROMPTS_TOO_LARGE_TEXT;
+      if (promptDialogErrorNode) {
+        promptDialogErrorNode.textContent = dialog.error;
+        promptDialogErrorNode.classList.remove('agy-hidden');
+      }
+      if (promptDialogCountNode) promptDialogCountNode.classList.add('is-over');
+      return;
+    }
+    const commit = (): void => {
+      if (dialog.section === 'systemPrompt' && canPromptPromptSessionRefresh()) {
+        promptSysDirty = true;
+      }
+      next.rawPassthrough[dialog.section] = null;
+      const text =
+        dialog.mode === 'add' ? '已添加：' + name : '已保存：' + name;
+      promptDialog = null;
+      promptDialogCountNode = null;
+      promptDialogErrorNode = null;
+      void persistPromptConfig(next, text);
+    };
+    runWithPromptPassthroughGuard(dialog.section, commit);
+  };
+
+  /* ---------------- 第 5 页签：三区编辑器渲染 ---------------- */
+
+  const renderPromptSectionHead = (section: PromptLayerSection): HTMLElement => {
+    const head = createNode(doc, 'div', 'agy-console-prompt-head');
+    const titleGroup = createNode(doc, 'div', 'agy-console-prompt-head-title');
+    titleGroup.append(
+      createNode(
+        doc,
+        'h2',
+        'agy-console-prompt-section-title',
+        promptSectionName(section),
+      ),
+      createNode(
+        doc,
+        'span',
+        'agy-console-prompt-badge',
+        CONSOLE_PROMPTS_SECTION_BADGES[section],
+      ),
+      renderPromptInfoButton(section),
+    );
+
+    const meta = createNode(doc, 'div', 'agy-console-prompt-head-meta');
+    const compiled = getEffectiveCompiled(promptConfigOrEmpty());
+    if (section === 'agents') {
+      const bytes = utf8ByteLength(compiled.agents);
+      const percent = Math.min(
+        100,
+        Math.round((bytes / AGENTS_MD_MAX_BYTES) * 100),
+      );
+      const meter = createNode(doc, 'div', 'agy-console-prompt-meter');
+      const fill = createNode(doc, 'i', 'agy-console-prompt-meter-fill');
+      fill.style.width = percent + '%';
+      fill.classList.toggle('is-over', bytes > AGENTS_MD_MAX_BYTES);
+      fill.classList.toggle(
+        'is-warn',
+        bytes > AGENTS_MD_MAX_BYTES * 0.83 && bytes <= AGENTS_MD_MAX_BYTES,
+      );
+      meter.append(fill);
+      meter.dataset.percent = String(percent);
+      const label = createNode(
+        doc,
+        'span',
+        'agy-console-prompt-bytes' +
+          (bytes > AGENTS_MD_MAX_BYTES ? ' is-over' : ''),
+        formatPromptAgentsBytes(bytes),
+      );
+      label.dataset.agyRole = 'prompt-agents-bytes';
+      meta.append(meter, label);
+    } else if (section === 'systemPrompt') {
+      // 跟随全局默认时三区为只读预览：绝不出现任何作用于该对话的换新入口。
+      if (promptSysDirty && !isPromptFollowingGlobal()) {
+        meta.append(renderPromptRefreshSessionButton());
+      }
+      meta.append(
+        createNode(
+          doc,
+          'span',
+          'agy-console-prompt-bytes',
+          formatPromptBytes(utf8ByteLength(compiled.systemPrompt)),
+        ),
+      );
+    } else {
+      meta.append(
+        createNode(
+          doc,
+          'span',
+          'agy-console-prompt-bytes',
+          formatPromptBytes(utf8ByteLength(compiled.tail)),
+        ),
+      );
+    }
+
+    const add = createButton(
+      doc,
+      'agy-console-btn is-primary agy-console-prompt-add',
+      CONSOLE_PROMPTS_ADD_TEXT,
+    );
+    add.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.add);
+    add.dataset.promptSection = section;
+    add.disabled = isPromptFollowingGlobal();
+    add.addEventListener('click', () => {
+      if (disposed || isPromptFollowingGlobal()) return;
+      openPromptDialog('add', section);
+    });
+    meta.append(add);
+    head.append(titleGroup, meta);
+    return head;
+  };
+
+  const renderPromptRefreshSessionButton = (): HTMLElement => {
+    const button = createButton(
+      doc,
+      'agy-console-prompt-refresh-session',
+      promptRefreshing
+        ? CONSOLE_PROMPTS_SESSION_REFRESHING_TEXT
+        : CONSOLE_PROMPTS_REFRESH_SESSION_TEXT,
+    );
+    button.setAttribute(
+      'data-agy-action',
+      CONSOLE_PROMPTS_ACTIONS.refreshSession,
+    );
+    button.disabled = promptRefreshing;
+    button.addEventListener('click', () => {
+      if (disposed || promptRefreshing) return;
+      void refreshPromptSession();
+    });
+    return button;
+  };
+
+  /** 未识别内容提示条（每区独立，仅在该区存在 Raw 直通块时出现）。 */
+  const renderPromptRawBanner = (
+    section: PromptLayerSection,
+  ): HTMLElement | null => {
+    const block = promptConfigOrEmpty().rawPassthrough[section];
+    if (!block) return null;
+    const banner = createNode(doc, 'div', 'agy-console-prompt-warnbar');
+    banner.dataset.promptSection = section;
+    banner.append(
+      createNode(
+        doc,
+        'span',
+        'agy-console-prompt-warn-text',
+        formatPromptRawBannerText(block.strayCount, block.unrecognizedBytes),
+      ),
+    );
+    const actions = createNode(doc, 'div', 'agy-console-prompt-warn-actions');
+    const jump = createButton(
+      doc,
+      'agy-console-prompt-jump',
+      CONSOLE_PROMPTS_JUMP_RAW_TEXT,
+    );
+    jump.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.jumpRaw);
+    jump.dataset.promptSection = section;
+    jump.disabled = isPromptFollowingGlobal();
+    jump.addEventListener('click', () => {
+      if (disposed || isPromptFollowingGlobal()) return;
+      jumpToPromptRawCheck(section);
+    });
+
+    const armed = promptDiscardArmedSection === section;
+    const discard = createButton(
+      doc,
+      'agy-console-prompt-discard' + (armed ? ' is-armed' : ''),
+      armed ? CONSOLE_PROMPTS_DISCARD_ARMED_TEXT : CONSOLE_PROMPTS_DISCARD_TEXT,
+    );
+    discard.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.discard);
+    discard.setAttribute('data-armed', armed ? 'true' : 'false');
+    discard.dataset.promptSection = section;
+    discard.disabled = isPromptFollowingGlobal();
+    discard.addEventListener('click', () => {
+      if (disposed || isPromptFollowingGlobal()) return;
+      onPromptDiscardClick(section);
+    });
+    discard.addEventListener('blur', () => {
+      if (disposed) return;
+      if (promptDiscardArmedSection !== section) return;
+      clearPromptDiscardArm();
+      render();
+    });
+    actions.append(jump, discard);
+    banner.append(actions);
+    return banner;
+  };
+
+  const renderPromptItemCard = (
+    section: PromptLayerSection,
+    item: PromptLayerItem,
+    index: number,
+    total: number,
+    allowRef: boolean,
+  ): HTMLElement => {
+    // 跟随全局默认：正文可看，但启停 / 排序 / 编辑 / 删除一律禁用（只读预览）。
+    const readonly = isPromptFollowingGlobal();
+    const card = createNode(
+      doc,
+      'div',
+      'agy-console-prompt-item' + (item.enabled ? '' : ' is-disabled'),
+    );
+    card.dataset.promptSection = section;
+    card.dataset.itemId = item.id;
+
+    const toggle = createButton(
+      doc,
+      'agy-console-prompt-toggle' + (item.enabled ? ' is-on' : ''),
+      '',
+    );
+    toggle.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toggle);
+    toggle.setAttribute('aria-pressed', item.enabled ? 'true' : 'false');
+    toggle.setAttribute(
+      'aria-label',
+      (item.enabled ? '停用' : '启用') +
+        '：' +
+        (item.name.trim() || CONSOLE_PROMPTS_UNTITLED_TEXT),
+    );
+    toggle.append(createNode(doc, 'span', 'agy-console-prompt-toggle-knob'));
+    toggle.disabled = readonly;
+    toggle.addEventListener('click', () => {
+      if (disposed || readonly) return;
+      togglePromptItem(section, item.id);
+    });
+
+    const main = createNode(doc, 'div', 'agy-console-prompt-item-main');
+    const titleRow = createNode(doc, 'div', 'agy-console-prompt-item-titles');
+    titleRow.append(
+      createNode(
+        doc,
+        'span',
+        'agy-console-prompt-item-name',
+        item.name.trim() || CONSOLE_PROMPTS_UNTITLED_TEXT,
+      ),
+      createNode(
+        doc,
+        'span',
+        'agy-console-prompt-item-bytes',
+        formatPromptBytes(utf8ByteLength(item.content)),
+      ),
+    );
+    const firstLine = (item.content.split(String.fromCharCode(10))[0] ?? '').slice(
+      0,
+      52,
+    );
+    const preview =
+      firstLine + (item.content.length > firstLine.length ? '…' : '');
+    main.append(
+      titleRow,
+      createNode(
+        doc,
+        'div',
+        'agy-console-prompt-item-preview',
+        preview || CONSOLE_PROMPTS_EMPTY_CONTENT_TEXT,
+      ),
+    );
+    main.addEventListener('click', () => {
+      if (disposed || readonly) return;
+      openPromptDialog('edit', section, item.id);
+    });
+
+    const actions = createNode(doc, 'div', 'agy-console-prompt-item-actions');
+    if (allowRef) {
+      const reffed = promptConfigOrEmpty().tail.refs.some(
+        (ref) => ref.source === section && ref.itemId === item.id,
+      );
+      const refButton = createButton(
+        doc,
+        'agy-console-prompt-ref' + (reffed ? ' is-on' : ''),
+        reffed ? CONSOLE_PROMPTS_REF_ACTIVE_TEXT : CONSOLE_PROMPTS_REF_TEXT,
+      );
+      refButton.setAttribute(
+        'data-agy-action',
+        CONSOLE_PROMPTS_ACTIONS.reference,
+      );
+      refButton.dataset.promptSection = section;
+      refButton.dataset.itemId = item.id;
+      refButton.setAttribute('aria-pressed', reffed ? 'true' : 'false');
+      refButton.disabled = readonly;
+      refButton.addEventListener('click', () => {
+        if (disposed || readonly) return;
+        togglePromptReference(section as TailRefSource, item.id);
+      });
+      actions.append(refButton);
+    }
+
+    const up = createButton(
+      doc,
+      'agy-console-prompt-mini',
+      CONSOLE_PROMPTS_MOVE_UP_TEXT,
+    );
+    up.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.moveUp);
+    up.disabled = readonly || index === 0;
+    up.setAttribute('aria-label', '上移');
+    up.addEventListener('click', () => {
+      if (disposed || readonly || index === 0) return;
+      movePromptItem(section, item.id, -1);
+    });
+    const down = createButton(
+      doc,
+      'agy-console-prompt-mini',
+      CONSOLE_PROMPTS_MOVE_DOWN_TEXT,
+    );
+    down.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.moveDown);
+    down.disabled = readonly || index === total - 1;
+    down.setAttribute('aria-label', '下移');
+    down.addEventListener('click', () => {
+      if (disposed || readonly || index === total - 1) return;
+      movePromptItem(section, item.id, 1);
+    });
+    const edit = createButton(
+      doc,
+      'agy-console-prompt-mini',
+      CONSOLE_PROMPTS_EDIT_TEXT,
+    );
+    edit.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.edit);
+    edit.disabled = readonly;
+    edit.addEventListener('click', () => {
+      if (disposed || readonly) return;
+      openPromptDialog('edit', section, item.id);
+    });
+    const remove = createButton(
+      doc,
+      'agy-console-prompt-mini agy-console-prompt-danger',
+      CONSOLE_PROMPTS_DELETE_TEXT,
+    );
+    remove.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.remove);
+    remove.disabled = readonly;
+    remove.addEventListener('click', () => {
+      if (disposed || readonly) return;
+      deletePromptItem(section, item.id);
+    });
+    actions.append(up, down, edit, remove);
+    card.append(toggle, main, actions);
+    return card;
+  };
+
+  const renderPromptItemList = (
+    section: PromptLayerSection,
+    items: readonly PromptLayerItem[],
+    allowRef: boolean,
+  ): HTMLElement => {
+    const list = createNode(doc, 'div', 'agy-console-prompt-list');
+    if (items.length === 0) {
+      list.append(
+        createNode(
+          doc,
+          'div',
+          'agy-console-prompt-empty',
+          CONSOLE_PROMPTS_EMPTY_ITEMS_TEXT,
+        ),
+      );
+      return list;
+    }
+    items.forEach((item, index) => {
+      list.append(
+        renderPromptItemCard(section, item, index, items.length, allowRef),
+      );
+    });
+    return list;
+  };
+
+  /** 尾部引用卡：来源徽标 + 标题 + 锚点 / 全文预览 + 一键切换 + 移除。 */
+  const renderPromptRefCard = (ref: TailPromptRef): HTMLElement | null => {
+    const cfg = promptConfigOrEmpty();
+    const sourceItems = ref.source === 'agents' ? cfg.agents : cfg.systemPrompt;
+    const item = sourceItems.find((entry) => entry.id === ref.itemId) ?? null;
+    if (!item) return null;
+    const card = createNode(
+      doc,
+      'div',
+      'agy-console-prompt-ref-card' + (item.enabled ? '' : ' is-disabled'),
+    );
+    card.dataset.refSource = ref.source;
+    card.dataset.refItemId = ref.itemId;
+    card.append(
+      createNode(
+        doc,
+        'span',
+        'agy-console-prompt-ref-tag',
+        ref.source === 'agents' ? 'AGENTS' : 'System',
+      ),
+      createNode(
+        doc,
+        'span',
+        'agy-console-prompt-ref-name',
+        item.name.trim() || CONSOLE_PROMPTS_UNTITLED_TEXT,
+      ),
+    );
+    if (!item.enabled) {
+      card.append(
+        createNode(doc, 'span', 'agy-console-prompt-ref-off', '已停用'),
+      );
+    } else {
+      const snippet =
+        ref.style === 'full'
+          ? '<prompt name="' +
+            (item.name.trim() || CONSOLE_PROMPTS_UNTITLED_TEXT) +
+            '">'
+          : formatTailAnchorLine(ref.source, item.name);
+      card.append(
+        createNode(
+          doc,
+          'span',
+          'agy-console-prompt-ref-snippet',
+          snippet.replace(/\r?\n/g, ' '),
+        ),
+      );
+    }
+    const readonly = isPromptFollowingGlobal();
+    const style = createButton(
+      doc,
+      'agy-console-prompt-ref-style',
+      ref.style === 'anchor'
+        ? CONSOLE_PROMPTS_REF_ANCHOR_TEXT
+        : CONSOLE_PROMPTS_REF_FULL_TEXT,
+    );
+    style.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.refStyle);
+    style.setAttribute('aria-label', '切换锚点 / 全文');
+    style.disabled = readonly;
+    style.addEventListener('click', () => {
+      if (disposed || readonly) return;
+      togglePromptRefStyle(ref.source, ref.itemId);
+    });
+    const drop = createButton(
+      doc,
+      'agy-console-prompt-ref-remove',
+      '×',
+    );
+    drop.title = CONSOLE_PROMPTS_REF_REMOVE_TITLE;
+    drop.setAttribute('aria-label', CONSOLE_PROMPTS_REF_REMOVE_TITLE);
+    drop.disabled = readonly;
+    drop.addEventListener('click', () => {
+      if (disposed || readonly) return;
+      togglePromptReference(ref.source, ref.itemId);
+    });
+    const actions = createNode(doc, 'div', 'agy-console-prompt-ref-actions');
+    actions.append(style, drop);
+    card.append(actions);
+    return card;
+  };
+
+  /** 尾部紧凑触发条：关闭 / 每轮 / 隔 N 轮 / 仅手动 + 隔 N 输入 + 下轮触发。 */
+  const renderPromptTailTriggerRow = (): HTMLElement => {
+    const cfg = promptConfigOrEmpty();
+    // 跟随全局默认：轮次模式只读，但「⚡ 下轮触发」始终可用（仍可预约该对话）。
+    const readonly = isPromptFollowingGlobal();
+    const row = createNode(doc, 'div', 'agy-console-prompt-tail-row');
+    const left = createNode(doc, 'div', 'agy-console-prompt-tail-left');
+    const modes = createNode(
+      doc,
+      'div',
+      'agy-console-pill-group agy-console-prompt-tail-modes',
+    );
+    modes.setAttribute('role', 'group');
+    for (const mode of CONSOLE_PROMPTS_TAIL_MODE_LABELS) {
+      const active = cfg.tail.mode === mode.value;
+      const button = createButton(
+        doc,
+        'agy-console-pill' + (active ? ' is-active' : ''),
+        mode.label,
+      );
+      button.dataset.value = mode.value;
+      button.dataset.agyAction = CONSOLE_PROMPTS_ACTIONS.tailMode;
+      button.setAttribute('aria-pressed', active ? 'true' : 'false');
+      button.disabled = readonly;
+      button.addEventListener('click', () => {
+        if (disposed || readonly) return;
+        pickPromptTailMode(mode.value);
+      });
+      modes.append(button);
+    }
+    left.append(modes);
+
+    if (cfg.tail.mode === 'interval') {
+      const wrap = createNode(doc, 'label', 'agy-console-prompt-interval');
+      const input = createNode(
+        doc,
+        'input',
+        'agy-console-prompt-interval-input',
+      );
+      input.type = 'number';
+      input.min = String(TAIL_INTERVAL_MIN);
+      input.max = String(TAIL_INTERVAL_MAX);
+      input.step = '1';
+      input.value = String(cfg.tail.intervalTurns);
+      input.setAttribute('aria-label', CONSOLE_PROMPTS_INTERVAL_ARIA);
+      input.disabled = readonly;
+      input.addEventListener('change', () => {
+        if (disposed || readonly) return;
+        updatePromptInterval(input.value);
+      });
+      wrap.append(
+        input,
+        createNode(
+          doc,
+          'span',
+          'agy-console-prompt-interval-unit',
+          CONSOLE_PROMPTS_INTERVAL_UNIT_TEXT,
+        ),
+      );
+      left.append(wrap);
+    }
+
+    row.append(left);
+
+    const trigger = createButton(
+      doc,
+      'agy-console-prompt-trigger' + (promptTailPending ? ' is-pending' : ''),
+      promptTailBusy
+        ? CONSOLE_PROMPTS_TRIGGER_BUSY_TEXT
+        : promptTailPending
+          ? CONSOLE_PROMPTS_TRIGGER_PENDING_TEXT
+          : CONSOLE_PROMPTS_TRIGGER_TEXT,
+    );
+    trigger.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.triggerNow);
+    trigger.disabled = promptTailBusy;
+    trigger.setAttribute('aria-pressed', promptTailPending ? 'true' : 'false');
+    if (promptTailPending) {
+      trigger.title = CONSOLE_PROMPTS_TRIGGER_CANCEL_TITLE;
+    }
+    trigger.addEventListener('click', () => {
+      if (disposed || promptTailBusy) return;
+      void triggerPromptTail();
+    });
+    row.append(trigger);
+    return row;
+  };
+
+  /**
+   * 尾部提醒的「同时重灌酒馆完整预设」轻巧开关行。
+   *
+   * 绑定 `config.tail.includeFullPreset`：点击即保存，失败自动回滚并 toast。
+   */
+  const renderPromptTailFullPresetRow = (): HTMLElement => {
+    const cfg = promptConfigOrEmpty();
+    const enabled = cfg.tail.includeFullPreset === true;
+    const row = createNode(doc, 'div', 'agy-console-prompt-full-preset');
+    const text = createNode(doc, 'div', 'agy-console-prompt-full-preset-text');
+    text.append(
+      createNode(
+        doc,
+        'div',
+        'agy-console-prompt-full-preset-title',
+        CONSOLE_PROMPTS_FULL_PRESET_TITLE,
+      ),
+      createNode(
+        doc,
+        'div',
+        'agy-console-prompt-full-preset-sub',
+        enabled
+          ? CONSOLE_PROMPTS_FULL_PRESET_ON_TEXT
+          : CONSOLE_PROMPTS_FULL_PRESET_OFF_TEXT,
+      ),
+    );
+    const toggle = createButton(
+      doc,
+      'agy-console-prompt-toggle' + (enabled ? ' is-on' : ''),
+      '',
+    );
+    toggle.setAttribute('role', 'switch');
+    toggle.setAttribute('aria-checked', enabled ? 'true' : 'false');
+    toggle.setAttribute('aria-label', CONSOLE_PROMPTS_FULL_PRESET_TITLE);
+    toggle.dataset.agyAction = CONSOLE_PROMPTS_ACTIONS.tailFullPreset;
+    toggle.disabled = isPromptFollowingGlobal();
+    toggle.append(createNode(doc, 'span', 'agy-console-prompt-toggle-knob'));
+    toggle.addEventListener('click', () => {
+      if (disposed || isPromptFollowingGlobal()) return;
+      togglePromptTailFullPreset();
+    });
+    row.append(text, toggle);
+    return row;
+  };
+
+  const renderPromptSubBlock = (
+    title: string,
+    count: number,
+  ): { block: HTMLElement; list: HTMLElement } => {
+    const block = createNode(doc, 'div', 'agy-console-prompt-subblock');
+    const head = createNode(doc, 'div', 'agy-console-prompt-subhead');
+    head.append(
+      createNode(doc, 'span', 'agy-console-prompt-subtitle', title),
+      createNode(
+        doc,
+        'span',
+        'agy-console-prompt-subcount',
+        '(' + String(count) + ')',
+      ),
+    );
+    const list = createNode(doc, 'div', 'agy-console-prompt-sub-list');
+    block.append(head, list);
+    return { block, list };
+  };
+
+  const renderPromptSection = (section: PromptLayerSection): HTMLElement => {
+    const panel = createNode(doc, 'section', 'agy-console-prompt-section');
+    panel.dataset.promptSection = section;
+    panel.append(renderPromptSectionHead(section));
+    if (section === 'tail') {
+      panel.append(renderPromptTailTriggerRow(), renderPromptTailFullPresetRow());
+    }
+    const banner = renderPromptRawBanner(section);
+    if (banner) panel.append(banner);
+    if (section !== 'tail') {
+      panel.append(renderPromptItemList(section, promptItems(section), true));
+      return panel;
+    }
+
+    const cfg = promptConfigOrEmpty();
+    const refs = renderPromptSubBlock(
+      CONSOLE_PROMPTS_REF_BLOCK_TITLE,
+      cfg.tail.refs.length,
+    );
+    if (cfg.tail.refs.length === 0) {
+      refs.list.append(
+        createNode(
+          doc,
+          'div',
+          'agy-console-prompt-empty',
+          CONSOLE_PROMPTS_EMPTY_REFS_TEXT,
+        ),
+      );
+    } else {
+      for (const ref of cfg.tail.refs) {
+        const card = renderPromptRefCard(ref);
+        if (card) refs.list.append(card);
+      }
+    }
+    const own = renderPromptSubBlock(
+      CONSOLE_PROMPTS_OWN_BLOCK_TITLE,
+      cfg.tail.ownItems.length,
+    );
+    own.list.append(renderPromptItemList('tail', cfg.tail.ownItems, false));
+    panel.append(refs.block, own.block);
+    return panel;
+  };
+
+  /* ---------------- 第 5 页签：Raw 视图渲染 ---------------- */
+
+  const renderPromptGuardBox = (): HTMLElement =>
+    createNode(
+      doc,
+      'div',
+      'agy-console-prompt-guard',
+      promptGuardrailText || CONSOLE_PROMPTS_GUARD_FALLBACK_TEXT,
+    );
+
+  const renderPromptRawPanel = (section: PromptLayerSection): HTMLElement => {
+    const panel = createNode(doc, 'section', 'agy-console-prompt-raw-panel');
+    panel.dataset.promptSection = section;
+    panel.id = 'agy-console-prompt-raw-' + section;
+    const head = createNode(doc, 'div', 'agy-console-prompt-raw-head');
+    const titles = createNode(doc, 'div', 'agy-console-prompt-raw-titles');
+    titles.append(
+      createNode(
+        doc,
+        'span',
+        'agy-console-prompt-raw-title',
+        promptSectionName(section),
+      ),
+    );
+    const value = promptRawDraft[section];
+    const info = detectRawUnrecognized(section, value, promptConfigOrEmpty());
+    const badge = createNode(
+      doc,
+      'span',
+      'agy-console-prompt-unrec' + (info.hasUnrecognized ? '' : ' agy-hidden'),
+      CONSOLE_PROMPTS_RAW_UNRECOGNIZED_TEXT,
+    );
+    badge.dataset.strayCount = String(info.strayCount);
+    promptRawUnrecNodes[section] = badge;
+    titles.append(badge);
+    if (section === 'systemPrompt') {
+      const guard = createButton(
+        doc,
+        'agy-console-prompt-guard-toggle',
+        CONSOLE_PROMPTS_GUARD_TOGGLE_TEXT,
+      );
+      guard.setAttribute(
+        'data-agy-action',
+        CONSOLE_PROMPTS_ACTIONS.guardToggle,
+      );
+      guard.setAttribute('aria-expanded', promptGuardVisible ? 'true' : 'false');
+      guard.addEventListener('click', () => {
+        if (disposed) return;
+        promptGuardVisible = !promptGuardVisible;
+        render();
+      });
+      titles.append(guard);
+    }
+    const bytes = createNode(
+      doc,
+      'span',
+      'agy-console-prompt-bytes' +
+        (section === 'agents' && utf8ByteLength(value) > AGENTS_MD_MAX_BYTES
+          ? ' is-over'
+          : ''),
+      section === 'agents'
+        ? formatPromptAgentsBytes(utf8ByteLength(value))
+        : formatPromptBytes(utf8ByteLength(value)),
+    );
+    promptRawByteNodes[section] = bytes;
+    head.append(titles, bytes);
+    panel.append(head);
+    if (section === 'systemPrompt' && promptGuardVisible) {
+      panel.append(renderPromptGuardBox());
+    }
+    const area = createNode(
+      doc,
+      'textarea',
+      'agy-console-prompt-raw-textarea' +
+        (promptRawTakeover ? '' : ' is-readonly'),
+    );
+    area.rows = section === 'agents' ? 5 : 4;
+    area.value = value;
+    area.placeholder = CONSOLE_PROMPTS_EMPTY_CONTENT_TEXT;
+    area.setAttribute('data-prompt-raw', section);
+    area.readOnly = !promptRawTakeover;
+    area.addEventListener('input', () => {
+      if (disposed) return;
+      onPromptRawInput(section, area.value);
+    });
+    panel.append(area);
+    return panel;
+  };
+
+  const renderPromptsRaw = (): HTMLElement => {
+    const readonly = isPromptFollowingGlobal();
+    const root = createNode(
+      doc,
+      'div',
+      'agy-console-prompts-raw agy-console-prompt-sections' +
+        (readonly ? ' is-readonly' : ''),
+    );
+    const bar = createNode(doc, 'div', 'agy-console-prompt-raw-bar');
+    const dirty = isPromptRawDirty();
+    const status = createNode(
+      doc,
+      'span',
+      'agy-console-prompt-raw-status' +
+        (dirty ? ' is-dirty' : promptRawTakeover ? ' is-free' : ''),
+      !promptRawTakeover
+        ? CONSOLE_PROMPTS_RAW_STATUS_READONLY_TEXT
+        : dirty
+          ? CONSOLE_PROMPTS_RAW_STATUS_DIRTY_TEXT
+          : CONSOLE_PROMPTS_RAW_STATUS_FREE_TEXT,
+    );
+    promptRawStatusNode = status;
+    bar.append(status);
+
+    const notice = createNode(
+      doc,
+      'span',
+      'agy-console-prompt-raw-notice' +
+        (promptRawNotice ? '' : ' agy-hidden') +
+        (promptRawNotice?.tone === 'error' ? ' is-error' : ''),
+      promptRawNotice ? promptRawNotice.text : '',
+    );
+    promptRawNoticeNode = notice;
+    bar.append(notice);
+
+    const actions = createNode(doc, 'div', 'agy-console-prompt-raw-actions');
+    const save = createButton(
+      doc,
+      'agy-console-btn is-primary agy-console-prompt-raw-save',
+      promptSaving
+        ? CONSOLE_PROMPTS_RAW_SAVE_BUSY_TEXT
+        : CONSOLE_PROMPTS_RAW_SAVE_TEXT,
+    );
+    save.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.rawSave);
+    save.hidden = !promptRawTakeover;
+    save.disabled = promptSaving || readonly;
+    save.addEventListener('click', () => {
+      if (disposed || promptSaving || readonly) return;
+      void savePromptRaw();
+    });
+    promptRawSaveNode = save;
+
+    const toggle = createButton(
+      doc,
+      'agy-console-btn agy-console-prompt-raw-edit',
+      promptRawTakeover
+        ? CONSOLE_PROMPTS_RAW_EXIT_TEXT
+        : CONSOLE_PROMPTS_RAW_ENTER_TEXT,
+    );
+    toggle.setAttribute(
+      'data-agy-action',
+      CONSOLE_PROMPTS_ACTIONS.rawToggleEdit,
+    );
+    toggle.disabled = readonly;
+    toggle.addEventListener('click', () => {
+      if (disposed || readonly) return;
+      togglePromptRawTakeover();
+    });
+    actions.append(save, toggle);
+    bar.append(actions);
+    root.append(bar);
+    for (const section of PROMPT_SECTIONS) {
+      root.append(renderPromptRawPanel(section));
+    }
+    return root;
+  };
+
+  /* ---------------- 第 5 页签：会话作用域下拉框 + 状态条 ---------------- */
+
+  /**
+   * 顶部会话切换下拉框（32px，与「提示词编辑器 | Raw」胶囊完全平齐）。
+   *
+   * 选项：第 1 项固定为全局默认，后续为服务端候选（当前对话前缀 / 已定制标记）。
+   */
+  const renderPromptScopeSelect = (): HTMLElement => {
+    const select = createNode(
+      doc,
+      'select',
+      'agy-console-select agy-console-prompt-scope-select',
+    );
+    select.id = CONSOLE_PROMPTS_SCOPE_SELECT_ID;
+    select.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.scopeSelect);
+    select.setAttribute('aria-label', CONSOLE_PROMPTS_SCOPE_SELECT_ARIA);
+    const globalOption = createNode(
+      doc,
+      'option',
+      '',
+      CONSOLE_PROMPTS_SCOPE_GLOBAL_LABEL,
+    );
+    globalOption.value = 'global';
+    select.append(globalOption);
+    for (const option of promptScopeMenuOptions()) {
+      const node = createNode(doc, 'option', '', formatPromptScopeOptionLabel(option));
+      node.value = 'chat:' + option.chatKey;
+      select.append(node);
+    }
+    try {
+      select.value = promptScopeSelectValue();
+    } catch {
+      // 极老宿主对 value 赋值抛错时保持第 1 项，绝不影响渲染。
+    }
+    select.addEventListener('change', () => onPromptScopeSelectChange(select));
+    return select;
+  };
+
+  /**
+   * 会话状态条：仅在「具体对话 + 服务端明确启用多对话能力」时渲染。
+   *
+   * - 跟随全局：3 枚 26px 紧凑按钮（复制定制 / 空白定制 / 编辑全局默认）；
+   * - 已定制：1 枚「恢复跟随全局」，第 1 次点击原地武装、5 秒内第 2 次才提交。
+   */
+  const renderPromptScopeBar = (): HTMLElement | null => {
+    if (promptScope !== 'chat' || !promptScopeChatKey) return null;
+    if (!promptScopeMultiChatCapable) return null;
+    const following = isPromptFollowingGlobal();
+    const bar = createNode(
+      doc,
+      'div',
+      'agy-console-prompt-scope-bar ' + (following ? 'is-follow' : 'is-custom'),
+    );
+    bar.dataset.scopeMode = following ? 'follow' : 'custom';
+    bar.dataset.scopeChatKey = promptScopeChatKey;
+    const text = createNode(doc, 'div', 'agy-console-prompt-scope-bar-text');
+    text.append(
+      createNode(
+        doc,
+        'div',
+        'agy-console-prompt-scope-bar-title',
+        following
+          ? CONSOLE_PROMPTS_SCOPE_FOLLOW_TEXT
+          : CONSOLE_PROMPTS_SCOPE_CUSTOM_TEXT,
+      ),
+      createNode(
+        doc,
+        'div',
+        'agy-console-prompt-scope-bar-desc',
+        following
+          ? CONSOLE_PROMPTS_SCOPE_FOLLOW_DESC
+          : CONSOLE_PROMPTS_SCOPE_CUSTOM_DESC,
+      ),
+    );
+    const actions = createNode(doc, 'div', 'agy-console-prompt-scope-bar-actions');
+    if (following) {
+      const copy = createButton(
+        doc,
+        'agy-console-btn is-primary agy-console-prompt-scope-copy-global',
+        CONSOLE_PROMPTS_SCOPE_COPY_GLOBAL_TEXT,
+      );
+      copy.setAttribute(
+        'data-agy-action',
+        CONSOLE_PROMPTS_ACTIONS.scopeCopyGlobal,
+      );
+      copy.disabled = promptScopeBusy;
+      copy.addEventListener('click', () => {
+        if (disposed || promptScopeBusy) return;
+        void requestPromptScopeOverride('enable', 'global');
+      });
+      const startEmpty = createButton(
+        doc,
+        'agy-console-btn agy-console-prompt-scope-start-empty',
+        CONSOLE_PROMPTS_SCOPE_START_EMPTY_TEXT,
+      );
+      startEmpty.setAttribute(
+        'data-agy-action',
+        CONSOLE_PROMPTS_ACTIONS.scopeStartEmpty,
+      );
+      startEmpty.disabled = promptScopeBusy;
+      startEmpty.addEventListener('click', () => {
+        if (disposed || promptScopeBusy) return;
+        void requestPromptScopeOverride('enable', 'empty');
+      });
+      const editGlobal = createButton(
+        doc,
+        'agy-console-btn agy-console-prompt-scope-edit-global',
+        CONSOLE_PROMPTS_SCOPE_EDIT_GLOBAL_TEXT,
+      );
+      editGlobal.setAttribute(
+        'data-agy-action',
+        CONSOLE_PROMPTS_ACTIONS.scopeEditGlobal,
+      );
+      editGlobal.disabled = promptScopeBusy;
+      editGlobal.addEventListener('click', () => {
+        if (disposed || promptScopeBusy) return;
+        switchPromptScopeToGlobal();
+      });
+      actions.append(copy, startEmpty, editGlobal);
+    } else {
+      const armed = promptScopeResetArmed;
+      const reset = createButton(
+        doc,
+        'agy-console-btn agy-console-prompt-scope-reset' +
+          (armed ? ' is-armed' : ''),
+        armed
+          ? CONSOLE_PROMPTS_SCOPE_RESET_ARMED_TEXT
+          : CONSOLE_PROMPTS_SCOPE_RESET_TEXT,
+      );
+      reset.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.scopeReset);
+      reset.setAttribute('data-armed', armed ? 'true' : 'false');
+      reset.disabled = promptScopeBusy;
+      reset.addEventListener('click', () => {
+        if (disposed || promptScopeBusy) return;
+        onPromptScopeResetClick();
+      });
+      // 失焦自动解除武装：绝不让确认窗口跨控件残留。
+      reset.addEventListener('blur', () => {
+        if (disposed || !promptScopeResetArmed) return;
+        clearPromptScopeResetArm();
+        if (opened && activeTab === 'prompts') render();
+      });
+      actions.append(reset);
+    }
+    bar.append(text, actions);
+    return bar;
+  };
+
+  /* ---------------- 第 5 页签：总入口 ---------------- */
+
+  const renderPromptsBar = (): HTMLElement => {
+    const bar = createNode(
+      doc,
+      'div',
+      'agy-console-prompts-bar agy-console-prompt-topbar',
+    );
+    const topbarLeft = createNode(
+      doc,
+      'div',
+      'agy-console-prompt-topbar-left',
+    );
+    const group = createNode(
+      doc,
+      'div',
+      'agy-console-pill-group agy-console-prompts-view',
+    );
+    group.setAttribute('role', 'group');
+    for (const view of Object.keys(
+      CONSOLE_PROMPTS_VIEW_LABELS,
+    ) as ConsolePromptsView[]) {
+      const active = view === promptView;
+      const button = createButton(
+        doc,
+        'agy-console-pill' + (active ? ' is-active' : ''),
+        CONSOLE_PROMPTS_VIEW_LABELS[view],
+      );
+      button.dataset.value = view;
+      button.dataset.agyAction = CONSOLE_PROMPTS_ACTIONS.view;
+      button.setAttribute('aria-pressed', active ? 'true' : 'false');
+      button.addEventListener('click', () => {
+        if (disposed) return;
+        setPromptView(view);
+      });
+      group.append(button);
+    }
+    // 同一排依次放置：分段胶囊 + 紧邻其旁的 32px 会话切换下拉框（视觉完全平齐）。
+    topbarLeft.append(group, renderPromptScopeSelect());
+    bar.append(topbarLeft);
+    if (promptSaving) {
+      bar.append(
+        createNode(
+          doc,
+          'span',
+          'agy-console-prompts-state agy-console-prompt-topbar-state',
+          CONSOLE_PROMPTS_SAVING_TEXT,
+        ),
+      );
+    } else if (promptNotice) {
+      bar.append(
+        createNode(
+          doc,
+          'span',
+          'agy-console-prompts-state agy-console-prompt-topbar-state ' +
+            (promptNotice.tone === 'ok' ? 'agy-console-ok' : 'agy-console-error'),
+          promptNotice.text,
+        ),
+      );
+    }
+    return bar;
+  };
+
+  const renderPromptsLoadError = (): HTMLElement => {
+    const card = createNode(doc, 'div', 'agy-console-prompts-error');
+    card.append(
+      createNode(
+        doc,
+        'p',
+        'agy-console-error',
+        promptLoadError || CONSOLE_PROMPTS_LOAD_FAILED_TEXT,
+      ),
+    );
+    const retry = createButton(
+      doc,
+      'agy-console-btn',
+      CONSOLE_PROMPTS_RETRY_TEXT,
+    );
+    retry.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.retry);
+    retry.disabled = promptLoading;
+    retry.addEventListener('click', () => {
+      if (disposed || promptLoading) return;
+      promptLoadError = '';
+      void loadPromptLayers(true);
+    });
+    card.append(retry);
+    return card;
+  };
+
+  const renderPromptsTab = (): void => {
+    promptRawStatusNode = null;
+    promptRawSaveNode = null;
+    promptRawNoticeNode = null;
+    promptRawByteNodes = {};
+    promptRawUnrecNodes = {};
+    promptInfoAnchorNodes = {};
+
+    const root = createNode(doc, 'div', 'agy-console-prompts');
+    root.id = CONSOLE_PROMPTS_ROOT_ID;
+    root.append(renderPromptsBar());
+    if (promptConfig) {
+      // 会话状态条只在载荷到达后渲染，避免加载瞬间闪出错误的作用域提示。
+      const scopeBar = renderPromptScopeBar();
+      if (scopeBar) root.append(scopeBar);
+    }
+    if (!promptConfig) {
+      if (promptLoadError) {
+        root.append(renderPromptsLoadError());
+      } else {
+        root.append(
+          createNode(
+            doc,
+            'p',
+            'agy-console-hint agy-console-prompts-loading',
+            CONSOLE_PROMPTS_LOADING_TEXT,
+          ),
+        );
+      }
+      body.append(root);
+      return;
+    }
+    if (promptLoadError) {
+      root.append(
+        createNode(doc, 'p', 'agy-console-error', promptLoadError),
+      );
+    }
+    if (promptView === 'raw') {
+      root.append(renderPromptsRaw());
+    } else {
+      const wrap = createNode(
+        doc,
+        'div',
+        'agy-console-prompts-blocks agy-console-prompt-sections' +
+          (isPromptFollowingGlobal() ? ' is-readonly' : ''),
+      );
+      for (const section of PROMPT_SECTIONS) {
+        wrap.append(renderPromptSection(section));
+      }
+      root.append(wrap);
+    }
+    body.append(root);
+    syncPromptRawLiveNodes();
+  };
+
   /* ---------------- 总渲染 ---------------- */
 
   const render = (renderOptions?: { resetScroll?: boolean }): void => {
@@ -5851,6 +9233,7 @@ export function createConsoleModal(
     if (activeTab === 'usage') renderUsageTab();
     else if (activeTab === 'details') renderDetailsTab();
     else if (activeTab === 'control') renderControlTab();
+    else if (activeTab === 'prompts') renderPromptsTab();
     else renderLogsTab();
 
     if (
@@ -5869,6 +9252,8 @@ export function createConsoleModal(
     paintQuotaButton();
     paintAccountBusy();
     paintCooldownHints();
+    // 第 5 页签的弹窗遮罩层与弹窗壳体同生命周期，必须随主渲染一并重建。
+    renderPromptOverlay();
   };
 
   /* ---------------- 打开 / 关闭 / 切换 ---------------- */
@@ -5967,6 +9352,32 @@ export function createConsoleModal(
   const onDocumentKeyDown = (event: Event): void => {
     const key = (event as KeyboardEvent).key;
     if (key !== 'Escape' && key !== 'Esc') return;
+    // 第 5 页签：Esc 优先关闭「未保存确认框 / 添加编辑弹窗」，其次是 ⓘ 气泡。
+    if (promptUnsavedOpen || promptDialog) {
+      if (promptUnsavedOpen) {
+        promptUnsavedOpen = false;
+        promptUnsavedError = '';
+        promptPendingLeave = null;
+      } else {
+        promptDialog = null;
+      }
+      try {
+        event.preventDefault?.();
+      } catch {
+        // 合成事件缺少 preventDefault 时忽略。
+      }
+      render();
+      return;
+    }
+    if (promptInfoKey) {
+      closePromptInfo();
+      try {
+        event.preventDefault?.();
+      } catch {
+        // 合成事件缺少 preventDefault 时忽略。
+      }
+      return;
+    }
     if (!opened) return;
     // 收边态下 Esc 绝不关闭：边缘标签必须一直停靠到人类主动展开为止。
     if (docked) return;
@@ -6012,9 +9423,11 @@ export function createConsoleModal(
     }
     // 诊断日志：只在真正打开且停在该 Tab 时单次拉取（绝不后台轮询）。
     if (activeTab === 'logs') void loadLogs();
+    // 提示词编排：首次真正停在「提示词编排」时才按需单次读取。
+    if (activeTab === 'prompts') ensurePromptLayersLoaded();
   };
 
-  const close = (): void => {
+  const closeInternal = (): void => {
     if (!opened) return;
     opened = false;
     docked = false;
@@ -6049,15 +9462,31 @@ export function createConsoleModal(
     // 关窗即彻底清理冷却短提示的定时器并隐藏提示，绝不留悬挂回调。
     hideCooldownHints('quota');
     hideCooldownHints('account');
+    // 第 5 页签：关窗即收起气泡与弹窗，并解除「未识别内容」二次确认武装态。
+    closePromptInfo();
+    promptDialog = null;
+    promptUnsavedOpen = false;
+    promptUnsavedError = '';
+    promptPendingLeave = null;
+    clearPromptDiscardArm();
+    // 会话作用域的原地二次确认同样绝不允许跨窗口残留。
+    clearPromptScopeResetArm();
   };
 
-  const setTab = (tab: ConsoleTab): void => {
-    const next = normalizeTab(tab);
-    if (activeTab === next) {
-      // 同一个 Tab 内点击：保留滚动位置原地重绘。
-      render();
-      return;
-    }
+  /**
+   * 关闭弹窗（带 Raw 未保存离开拦截）。
+   *
+   * 未做改动 / 不在自由编辑：直接关闭并静默退出自由编辑；
+   * 确有未保存改动：先弹三按钮确认框，人类裁决后再继续本次关闭。
+   */
+  const close = (): void => {
+    if (!opened) return;
+    if (!requestPromptLeave(() => closeInternal())) return;
+    closeInternal();
+  };
+
+  /** 真正落地一次跨 Tab 切换（已通过 Raw 未保存离开闸门）。 */
+  const applyTab = (next: ConsoleTab): void => {
     activeTab = next;
     modeConfirmExpanded = false;
     // 只有真正跨 Tab 切换才把滚动位置归零。
@@ -6070,8 +9499,22 @@ export function createConsoleModal(
       void loadAuthStatus();
       void loadLanAccessStatus();
     }
+    // 切到提示词编排：首次切入才按需单次读取。
+    if (next === 'prompts') ensurePromptLayersLoaded();
     // 切到诊断日志：单次按需拉取，同样绝不重复轮询。
     if (next === 'logs') void loadLogs();
+  };
+
+  const setTab = (tab: ConsoleTab): void => {
+    const next = normalizeTab(tab);
+    if (activeTab === next) {
+      // 同一个 Tab 内点击：保留滚动位置原地重绘。
+      render();
+      return;
+    }
+    // 离开「提示词编排」的 Raw 自由编辑前统一走未保存离开闸门。
+    if (!requestPromptLeave(() => applyTab(next))) return;
+    applyTab(next);
   };
 
   attach(closeButton as unknown as EventTargetLike, 'click', () => {
@@ -6169,7 +9612,42 @@ export function createConsoleModal(
         keepAlivePendingOnce = patch.keepAlivePendingOnce;
       }
       if (typeof patch.keepAliveChatKey === 'string') {
-        keepAliveChatKey = patch.keepAliveChatKey.trim();
+        const rawChatKey = patch.keepAliveChatKey.trim();
+        const nextChatKey = isPlaceholderPromptChatKey(rawChatKey) ? '' : rawChatKey;
+        const chatChanged = nextChatKey !== keepAliveChatKey;
+        keepAliveChatKey = nextChatKey;
+        if (chatChanged) {
+          // 酒馆外部切聊：Raw 有未保存草稿时绝不丢弃，作用域先保持原样，
+          // 等人类在未保存确认框里处理完再切换（草稿永远属于原对话）。
+          const canSwitchScope = !isPromptRawDirty();
+          if (canSwitchScope) {
+            // 新对话就绪 → 自动选中该对话；回到大厅 → 回到全局默认。
+            promptScope = nextChatKey ? 'chat' : 'global';
+            promptScopeChatKey = nextChatKey;
+            promptScopeHasOverride = false;
+            promptScopeHasActiveSession = false;
+            promptScopeHasActiveSessionKnown = false;
+            promptSysDirty = false;
+            clearPromptScopeResetArm();
+            promptDialog = null;
+            promptPassthroughConfirm = null;
+          }
+          if (promptLoaded) {
+            if (opened && activeTab === 'prompts' && canSwitchScope) {
+              // 保留 promptLoadSeq 竞态防护：迟到旧响应绝不覆盖新对话。
+              refreshPromptRecentChats();
+              void loadPromptLayers(true);
+            } else if (!(opened && activeTab === 'prompts')) {
+              promptConfig = null;
+              promptLoaded = false;
+              // 使在途旧请求失效，避免它把上一个对话的载荷写进新作用域。
+              if (promptLoading) {
+                promptLoadSeq += 1;
+                promptLoading = false;
+              }
+            }
+          }
+        }
       }
       if (typeof patch.currentSessionId === 'string') {
         currentSessionId = patch.currentSessionId.trim();
@@ -6228,7 +9706,23 @@ export function createConsoleModal(
       if (disposed) return;
       disposed = true;
       detach(win as unknown as EventTargetLike, 'resize', onViewportResize);
-      close();
+      // 第 5 页签：解绑全局点击监听、清理全部悬停 / 二次确认定时器并收起弹层。
+      detach(doc as unknown as EventTargetLike, 'click', onPromptDocumentClick);
+      clearPromptInfoTimers();
+      clearPromptDiscardArm();
+      clearPromptScopeResetArm();
+      promptDialog = null;
+      promptUnsavedOpen = false;
+      promptUnsavedError = '';
+      promptPendingLeave = null;
+      promptRawNotice = null;
+      promptTailBusy = false;
+      promptSaving = false;
+      promptRefreshing = false;
+      promptOverlay.replaceChildren();
+      promptOverlay.classList.add('agy-hidden');
+      promptInfoPopover.classList.add('agy-hidden');
+      closeInternal();
       if (confirmTimer !== null) clearTimeout(confirmTimer);
       if (restartWatchdog !== null) clearTimeout(restartWatchdog);
       clearStatelessConfirm();

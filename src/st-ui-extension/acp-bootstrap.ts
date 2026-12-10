@@ -2666,6 +2666,102 @@ function readStCharacterName(ctx: any): string {
   return String(ctx.name2 ?? '').trim();
 }
 
+/**
+ * 把「角色名 + 酒馆存档名」格式化为清爽易辨的下拉展示文案（纯函数，便于单测）。
+ *
+ * 例：
+ * - `('离异少妇', '离异少妇 - 2026-12-05@22h41m37s674ms')` → `'离异少妇 · 2026-12-05 22:41'`
+ * - `('埃瑟尔德大陆', '支线2')` → `'埃瑟尔德大陆 · 支线2'`
+ */
+export function formatStChatScopeLabel(characterName: unknown, chatId: unknown): string {
+  const name = String(characterName ?? '').trim();
+  const rawId = String(chatId ?? '').trim();
+  if (!name) return rawId;
+  if (!rawId || rawId === name) return name;
+  let suffix = rawId;
+  const dupPrefix = name + ' - ';
+  if (suffix.startsWith(dupPrefix)) {
+    suffix = suffix.slice(dupPrefix.length).trim();
+  }
+  const timeMatch = suffix.match(/^(\d{4}-\d{2}-\d{2})@(\d{2})h(\d{2})m(?:\d{2}s(?:\d+ms)?)?$/);
+  if (timeMatch) {
+    suffix = timeMatch[1] + ' ' + timeMatch[2] + ':' + timeMatch[3];
+  }
+  return suffix ? name + ' · ' + suffix : name;
+}
+
+/**
+ * 解析酒馆最近聊天元数据列表为提示词编排候选对话（纯函数，异常安全）。
+ *
+ * 每一项都按 `buildAcpChatKey(characterName, chatId)` 构造，确保与发送消息时的
+ * `chatKey` 100% 逐字一致，同角色多存档精准区分、绝不串台；当上下文已加载
+ * `characters` 列表时，自动过滤已删除角色卡或系统内置孤儿目录。
+ */
+export function parseStRecentChatScopes(
+  rawItems: unknown,
+  ctx?: { characters?: unknown; groups?: unknown } | null,
+): Array<{ chatKey: string; label: string }> {
+  if (!Array.isArray(rawItems)) return [];
+  const characters = Array.isArray(ctx?.characters) ? (ctx.characters as Array<any>) : [];
+  const groups = Array.isArray(ctx?.groups) ? (ctx.groups as Array<any>) : [];
+  const charByAvatar = new Map<string, string>();
+  for (const ch of characters) {
+    const avatar = typeof ch?.avatar === 'string' ? ch.avatar.trim() : '';
+    const name = typeof ch?.name === 'string' ? ch.name.trim() : '';
+    if (avatar && name) charByAvatar.set(avatar, name);
+  }
+  const hasKnownCharacters = charByAvatar.size > 0;
+  const groupById = new Map<string, string>();
+  for (const gr of groups) {
+    const id = gr?.id !== undefined && gr?.id !== null ? String(gr.id).trim() : '';
+    const name = typeof gr?.name === 'string' ? gr.name.trim() : '';
+    if (id && name) groupById.set(id, name);
+  }
+  const list: Array<{ chatKey: string; label: string }> = [];
+  const seen = new Set<string>();
+  for (const entry of rawItems) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    const rawFile = typeof rec.file_name === 'string' ? rec.file_name.trim() : '';
+    if (!rawFile) continue;
+    const chatId = rawFile.replace(/\.jsonl$/i, '').trim();
+    if (!chatId) continue;
+    let ownerName = '';
+    const avatar = typeof rec.avatar === 'string' ? rec.avatar.trim() : '';
+    const groupId =
+      rec.group !== undefined && rec.group !== null ? String(rec.group).trim() : '';
+    if (groupId) {
+      ownerName = groupById.get(groupId) || groupId;
+    } else if (avatar) {
+      if (hasKnownCharacters && !charByAvatar.has(avatar)) continue;
+      ownerName = charByAvatar.get(avatar) || avatar.replace(/\.png$/i, '').trim();
+    }
+    const chatKey = buildAcpChatKey(ownerName, chatId);
+    if (!chatKey || seen.has(chatKey)) continue;
+    seen.add(chatKey);
+    list.push({ chatKey, label: formatStChatScopeLabel(ownerName, chatId) });
+  }
+  return list;
+}
+
+/** 通过本插件只读端点拉取酒馆真实最近聊天列表（零正文读取、不触碰宿主欢迎页端点）。 */
+async function fetchStRecentChatScopes(): Promise<Array<{ chatKey: string; label: string }>> {
+  try {
+    const fetchFn = (globalThis as unknown as { fetch?: typeof fetch }).fetch;
+    if (typeof fetchFn !== 'function') return [];
+    const ctx = (globalThis as unknown as { SillyTavern?: { getContext?: () => any } })
+      ?.SillyTavern?.getContext?.();
+    const response = await fetchFn('/api/plugins/agy-tavern-bridge/ui/acp/st-chats', {
+      method: 'GET',
+    });
+    if (!response || !response.ok) return [];
+    const data = (await response.json()) as { chats?: unknown } | null;
+    return parseStRecentChatScopes(data?.chats, ctx);
+  } catch {
+    return [];
+  }
+}
+
 /** 读取 SillyTavern 当前聊天身份（缺失时返回空串）。 */
 export function readStChatIdentity(): {
   characterName: string;
@@ -3167,6 +3263,9 @@ export async function bootAcpMode(
       //   之后才定义，创建瞬间取值会踩 TDZ，因此只在真正点击时求值）。
       triggerAcpKeepAliveNow: (payload) => client.triggerAcpKeepAliveNow(payload),
       resolveKeepAliveChatKey: () => currentChatKey(),
+      // 提示词编排专用：只认酒馆当前**真实打开**的对话（大厅态严格返回空串，绝不回落 default）。
+      resolvePromptActiveChatKey: () => readStChatIdentity().chatKey,
+      listPromptScopeChats: () => fetchStRecentChatScopes(),
       onSwitchMode: (mode) => {
         if (mode === 'safe') void onSwitchSafeMode();
       },
@@ -3919,7 +4018,7 @@ export async function bootAcpMode(
     if (typeof raw.keepAlivePendingOnce === 'boolean') {
       consoleModal?.updateState({
         keepAlivePendingOnce: Boolean(raw.keepAlivePendingOnce),
-        keepAliveChatKey: currentChatKey(),
+        keepAliveChatKey: readStChatIdentity().chatKey,
       });
     }
     // Batch 2·4：方案 C 缓存热度指示灯 —— 纯本地渲染 + 分钟级文本自调度。
@@ -4083,6 +4182,7 @@ export async function bootAcpMode(
     const identity = readStChatIdentity();
     activeChatKey = identity.chatKey;
     inspectorChatKey = identity.chatKey;
+    consoleModal?.updateState({ keepAliveChatKey: identity.chatKey });
     if (!identity.chatKey) return false;
     void client.postActiveChat({
       chatKey: identity.chatKey,

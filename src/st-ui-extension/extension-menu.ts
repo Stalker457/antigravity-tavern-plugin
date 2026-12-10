@@ -15,6 +15,7 @@
  *   `.inline-drawer-toggle` 点击行为（否则会与酒馆自身的委托处理器互相抵消）；
  * - 用户可见文案零方向词。
  */
+import { AGY_PLUGIN_VERSION } from '../shared/version.js';
 import { beginCopyText } from './clipboard.js';
 import type { BridgeHealthInfo, BridgeRuntimeEnv } from './bridge-client.js';
 
@@ -29,8 +30,8 @@ export const AGY_EXT_MENU_HOST_ID = 'extensions_settings';
 /** 兜底挂载宿主（部分酒馆版本 / 主题只提供该容器）。 */
 export const AGY_EXT_MENU_FALLBACK_HOST_ID = 'extensions_settings2';
 
-/** 前端扩展版本（与 `manifest.json` 的 `version` 保持同步）。 */
-export const EXTENSION_UI_VERSION = '0.0.1';
+/** 前端扩展版本（构建期由根目录 `package.json#version` 单点注入，与 `manifest.json` 保持同步）。 */
+export const EXTENSION_UI_VERSION = AGY_PLUGIN_VERSION;
 
 /** 面板标题（与 manifest 的展示名逐字一致）。 */
 export const EXT_MENU_TITLE_TEXT = 'Antigravity Tavern Bridge';

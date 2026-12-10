@@ -356,6 +356,28 @@ export interface AcpDriverStatus {
   session: AcpSessionStatus | null;
 }
 
+/** `AGENTS.md` 原子同步结果（绝不携带任何正文）。 */
+export interface AcpAgentsMdSyncResult {
+  /** 是否写入了磁盘文件。 */
+  written: boolean;
+  /** `content` 留空时，本次调用是否真的删掉了磁盘上已存在的文件。 */
+  deleted: boolean;
+  /** `content` 的 UTF-8 字节数（留空时为 0）。 */
+  bytes: number;
+  /** `<workspaceDir>/AGENTS.md` 的绝对路径。 */
+  path: string;
+}
+
+/** 单轮尾部提醒投递文件的写入结果（绝不携带任何正文）。 */
+export interface AcpTailDispatchWriteResult {
+  /** 投递文件绝对路径。 */
+  path: string;
+  /** 是否真的写入了投递文件（正文留空时为 false，等价于清理）。 */
+  written: boolean;
+  /** 落盘 JSON 的 UTF-8 字节数（未写入时为 0）。 */
+  bytes: number;
+}
+
 /** AcpSessionManager 构造参数。 */
 export interface AcpSessionManagerOptions {
   /** 持久化根目录（通常是 PLUGIN_DATA）；会话记录写入 <dataDir>/acp-sessions.json。 */
@@ -366,8 +388,19 @@ export interface AcpSessionManagerOptions {
   clientOptions?: AcpClientOptions;
   /** 叙事工作区目录；缺省 ensureAcpNarrativeWorkspace(dataDir)。 */
   workspaceDir?: string;
-  /** 叙事护栏提示词；缺省 DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND。 */
+  /**
+   * 叙事护栏提示词（历史字段，向后兼容）。
+   *
+   * 无论传入什么，最终下发时都会经 `composeNarrativeSystemPromptAppend`
+   * 强制前置内置 3 行禁工具护栏，绝不允许覆盖护栏。
+   */
   systemPromptAppend?: string;
+  /**
+   * 自定义追加在「内置 3 行禁工具护栏」之后系统提示词。
+   *
+   * 缺省为空串（仅发送内置护栏）；优先级高于历史字段 `systemPromptAppend`。
+   */
+  customSystemPromptAppend?: string;
   /** 全局默认模型；缺省 gemini-4-neon-high。 */
   defaultModelId?: string;
   logger?: AcpLogger;

@@ -2,5 +2,5 @@
   "name": "antigravity-tavern-plugin",
   "displayName": "Antigravity Tavern (SillyTavern)",
   "description": "Host official SillyTavern inside Antigravity Aux Pane with compliant one-way human trigger, local token-gated bridge, and full character/preset/world-info support.",
-  "version": "0.0.1"
+  "version": "0.0.2"
 }
