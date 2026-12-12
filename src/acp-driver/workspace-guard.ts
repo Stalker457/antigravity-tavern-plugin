@@ -15,6 +15,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import type { AcpAgentsMdSyncResult, AcpTailDispatchWriteResult } from './types.js';
+import {
+  TOOL_PROMPT_NATIVE_SKILL_PREFIX,
+  TOOL_PROMPT_SKILL_FILE_NAME,
+  formatToolPromptSkillDocument,
+  resolveToolPromptMode,
+  resolveToolPromptReadPolicy,
+  type ToolPromptExposureMode,
+  type ToolPromptReadPolicy,
+} from '../shared/prompt-layers.js';
 
 /** 叙事工作区目录名（位于 `<baseDir>/acp-workspace`）。 */
 export const ACP_WORKSPACE_DIR_NAME = 'acp-workspace';
@@ -52,6 +61,32 @@ export const ACP_TAIL_HOOK_TIMEOUT_SECONDS = 10;
 /** 尾部提醒投递文件的默认过期时间（1 小时）。 */
 export const ACP_TAIL_DISPATCH_MAX_AGE_MS = 3600_000;
 
+/** 按需工具提示词只读库目录名（位于 `<workspaceDir>/prompt-library`）。 */
+export const ACP_PROMPT_LIBRARY_DIR_NAME = 'prompt-library';
+
+/** 按需工具提示词全局作用域子目录名。 */
+export const ACP_PROMPT_LIBRARY_GLOBAL_SCOPE = 'global';
+
+/** 按需工具提示词单对话作用域子目录前缀（后接 16 位 sha256 摘要）。 */
+export const ACP_PROMPT_LIBRARY_CHAT_PREFIX = 'chat-';
+
+/** 原生 Skill 目录名（位于 `<workspaceDir>/.agents/skills`）。 */
+export const ACP_SKILLS_DIR_NAME = 'skills';
+
+/** 原生 Skill / SKILL.md 封装文件名。 */
+export const ACP_SKILL_FILE_NAME = TOOL_PROMPT_SKILL_FILE_NAME;
+
+/** 插件托管的原生 Skill 目录前缀（仅管理本前缀，绝不碰用户自建 skill）。 */
+export const ACP_MANAGED_SKILL_PREFIX = TOOL_PROMPT_NATIVE_SKILL_PREFIX;
+
+/** 单条工具提示词安全 ID 正则（与共享层 `sanitizeToolPromptId` 严格一致）。 */
+const TOOL_PROMPT_SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
+
+/** 托管原生 Skill 目录名正则（`agy-tp-<safeId>`）。 */
+const MANAGED_SKILL_DIR_RE = new RegExp(
+  '^' + ACP_MANAGED_SKILL_PREFIX + '[a-zA-Z0-9_-]{1,80}$',
+);
+
 /** 投递 JSON 的 `text` 字段名（与 hook 内嵌解析保持一致）。 */
 const TAIL_DISPATCH_TEXT_FIELD = 'text';
 
@@ -72,10 +107,48 @@ export const DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND = [
 ].join('\n');
 
 /**
- * 层 1 的拒绝脚本源码（零第三方依赖）。
+ * 会话层内置叙事护栏的工具放行模式：
+ * - `'none'`：未启用任何工具提示词，保持原样 3 行严格禁工具护栏；
+ * - `'always'`：已启用工具提示词且策略为强制读取（默认），要求首读前先调用 `read_file`；
+ * - `'on_demand'`：已启用工具提示词且策略为按需读取，允许在任务相关时调用白名单 `read_file`。
+ */
+export type NarrativeToolGuardrailMode = 'none' | 'always' | 'on_demand';
+
+/** 启用工具提示词（强制读取模式）时的叙事护栏：消除与 AGENTS.md / 原生 Skill 的指令冲突。 */
+export const DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND_WITH_MANDATORY_TOOLS = [
+  '当前会话处于纯文本叙事模式，请遵守以下约定：',
+  '1. 严格禁止调用写入、编辑、终端、网络及其他外部工具；唯一允许且必须执行的例外是：若当前会话上下文中尚未读取 AGENTS.md 必读目录或已加载的 agy-tp-* Skill 对应的只读规范文件，必须在输出任何叙事正文或结构标签（如 <build>）之前，先调用 read_file 读取全部对应只读规范文件（可一次并行读取多条），读完后再严格遵循规范输出纯文本叙事正文；',
+  '2. 同一会话内已读取过的规范文件无需重复读取，不要在回复里提及文件或工具调用过程；',
+  '3. 除上述只读规范文件的 read_file 外，禁止调用或请求任何其他工具授权。',
+].join('\n');
+
+/** 启用工具提示词（按需读取模式）时的叙事护栏：显式豁免白名单只读 read_file。 */
+export const DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND_WITH_ON_DEMAND_TOOLS = [
+  '当前会话处于纯文本叙事模式，请遵守以下约定：',
+  '1. 严格禁止调用写入、编辑、终端、网络及其他外部工具；唯一允许的例外是：当当前剧情或回复任务需要 AGENTS.md 目录或已加载的 agy-tp-* Skill 对应的只读参考规范时，允许调用 read_file 读取对应只读文件（可一次并行读取多条），读完后直接输出纯文本叙事正文；',
+  '2. 不要在回复里提及文件或工具调用过程；',
+  '3. 除上述只读规范文件的 read_file 外，禁止调用或请求任何其他工具授权。',
+].join('\n');
+
+/** 按工具放行模式解析内置叙事护栏正文（`'none'` / 缺省恒返回原样 `DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND`）。 */
+export function resolveNarrativeSystemPromptGuardrail(
+  mode?: NarrativeToolGuardrailMode,
+): string {
+  if (mode === 'always') return DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND_WITH_MANDATORY_TOOLS;
+  if (mode === 'on_demand') return DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND_WITH_ON_DEMAND_TOOLS;
+  return DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND;
+}
+
+/**
+ * 层 1 的 PreToolUse 护栏脚本源码（零第三方依赖）。
  *
- * 契约：宿主通过 stdin 传入工具调用载荷，脚本**无条件**输出
- * `{ decision: 'deny', reason }` 并退出；绝不读取任何环境变量或密钥。
+ * 契约：宿主通过 stdin 传入工具调用载荷：
+ * - 默认 fail-closed 输出 `{ decision: 'deny', reason }`；
+ * - 唯一例外：工具名精确为 `read_file` / `default_api:read_file`，且目标路径经
+ *   `path.resolve` + `fs.realpathSync` 严格两层白名单校验，落在
+ *   `<workspaceDir>/prompt-library/<scopeDir>/<safeId>.md` 且真实存在（非目录、
+ *   无 `..`、无符号链接/junction 逃逸）时，输出 `{ decision: 'allow' }`；
+ * - 绝不读取任何环境变量/密钥，绝不向 stderr 输出正文或路径片段。
  */
 export const ACP_DENY_TOOLS_SCRIPT_SOURCE: string =
   [
@@ -83,27 +156,172 @@ export const ACP_DENY_TOOLS_SCRIPT_SOURCE: string =
     '/**',
     ' * 纯文本叙事模式 PreToolUse 护栏（零第三方依赖）。',
     ' *',
-    ' * 宿主把工具调用载荷通过 stdin 传入；本脚本无条件拒绝一切工具调用，',
-    ' * 只输出一条 deny 决策。绝不读取、打印任何密钥或对话正文。',
+    ' * 默认拒绝一切工具调用；仅对 prompt-library 下真实存在的白名单 .md 的 read_file',
+    ' * 返回 allow。绝不读取、打印任何密钥、路径片段或对话正文。',
     ' */',
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    "import { fileURLToPath } from 'node:url';",
+    '',
     "const REASON = '" + NARRATIVE_TOOL_DENY_REASON + "';",
+    'const AGENTS_DIR = path.dirname(fileURLToPath(import.meta.url));',
+    "const WORKSPACE_DIR = path.resolve(AGENTS_DIR, '..');",
+    "const LIBRARY_DIR = path.join(WORKSPACE_DIR, '" + ACP_PROMPT_LIBRARY_DIR_NAME + "');",
+    "const SKILLS_DIR = path.join(AGENTS_DIR, '" + ACP_SKILLS_DIR_NAME + "');",
+    "const ALLOWED_READ_TOOLS = new Set(['read_file', 'default_api:read_file']);",
+    'const SCOPE_DIR_RE = /^(?:global|chat-[0-9a-f]{16})$/;',
+    'const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;',
+    'const SAFE_MD_FILE_RE = /^[a-zA-Z0-9_-]{1,80}\\.md$/;',
+    "const MANAGED_SKILL_DIR_RE = /^" + ACP_MANAGED_SKILL_PREFIX + "[a-zA-Z0-9_-]{1,80}$/;",
+    "const SKILL_FILE_NAME = '" + ACP_SKILL_FILE_NAME + "';",
+    'const MAX_INPUT_BYTES = 4 * 1024 * 1024;',
+    'const INPUT_IDLE_TIMEOUT_MS = 1000;',
+    '',
+    'function asRecord(value) {',
+    "  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null;",
+    '}',
+    'function normalizeForCompare(p) {',
+    "  return process.platform === 'win32' ? p.toLowerCase() : p;",
+    '}',
+    'function isSamePath(a, b) {',
+    '  return normalizeForCompare(a) === normalizeForCompare(b);',
+    '}',
+    'function extractToolName(payload) {',
+    '  const tc = asRecord(payload.toolCall);',
+    '  const candidates = [tc?.name, payload.toolName, payload.tool_name];',
+    '  for (const c of candidates) {',
+    "    if (typeof c === 'string' && c.trim()) return c.trim();",
+    '  }',
+    "  return '';",
+    '}',
+    'function extractTargetPath(payload) {',
+    '  const tc = asRecord(payload.toolCall);',
+    '  const groups = [tc?.args, tc?.arguments, payload.toolInput, payload.tool_input, payload.args];',
+    "  const keys = ['Path', 'path', 'AbsolutePath', 'file_path', 'filePath'];",
+    '  for (const g of groups) {',
+    '    const rec = asRecord(g);',
+    '    if (!rec) continue;',
+    '    for (const k of keys) {',
+    '      const v = rec[k];',
+    "      if (typeof v === 'string' && v.length > 0) return v;",
+    '    }',
+    '  }',
+    "  return '';",
+    '}',
+    'function isAllowedPromptLibraryRead(rawTarget) {',
+    "  if (typeof rawTarget !== 'string' || !rawTarget.trim() || rawTarget.includes('\\u0000')) return false;",
+    '  const resolvedTarget = path.resolve(rawTarget);',
+    '  const relLib = path.relative(LIBRARY_DIR, resolvedTarget);',
+    "  if (relLib && relLib !== '.' && !relLib.startsWith('..') && !path.isAbsolute(relLib)) {",
+    '    const parts = relLib.split(path.sep);',
+    '    if (parts.length === 2) {',
+    '      const [scopeDirName, fileName] = parts;',
+    '      if (!SCOPE_DIR_RE.test(scopeDirName) || !SAFE_MD_FILE_RE.test(fileName)) return false;',
+    '      try {',
+    '        const realWorkspace = fs.realpathSync(WORKSPACE_DIR);',
+    "        const expectedLib = path.join(realWorkspace, '" + ACP_PROMPT_LIBRARY_DIR_NAME + "');",
+    '        const realLib = fs.realpathSync(LIBRARY_DIR);',
+    '        if (!isSamePath(realLib, expectedLib)) return false;',
+    '        const expectedScope = path.join(realLib, scopeDirName);',
+    '        const realScope = fs.realpathSync(path.join(LIBRARY_DIR, scopeDirName));',
+    '        if (!isSamePath(realScope, expectedScope)) return false;',
+    '        const realTarget = fs.realpathSync(resolvedTarget);',
+    '        const expectedTarget = path.join(realScope, fileName);',
+    '        if (!isSamePath(realTarget, expectedTarget)) return false;',
+    '        return fs.statSync(realTarget).isFile();',
+    '      } catch {',
+    '        return false;',
+    '      }',
+    '    }',
+    '    if (parts.length === 3) {',
+    '      const [scopeDirName, itemDirName, fileName] = parts;',
+    '      if (!SCOPE_DIR_RE.test(scopeDirName) || !SAFE_ID_RE.test(itemDirName) || fileName !== SKILL_FILE_NAME) return false;',
+    '      try {',
+    '        const realWorkspace = fs.realpathSync(WORKSPACE_DIR);',
+    "        const expectedLib = path.join(realWorkspace, '" + ACP_PROMPT_LIBRARY_DIR_NAME + "');",
+    '        const realLib = fs.realpathSync(LIBRARY_DIR);',
+    '        if (!isSamePath(realLib, expectedLib)) return false;',
+    '        const expectedScope = path.join(realLib, scopeDirName);',
+    '        const realScope = fs.realpathSync(path.join(LIBRARY_DIR, scopeDirName));',
+    '        if (!isSamePath(realScope, expectedScope)) return false;',
+    '        const expectedItemDir = path.join(realScope, itemDirName);',
+    '        const realItemDir = fs.realpathSync(path.join(LIBRARY_DIR, scopeDirName, itemDirName));',
+    '        if (!isSamePath(realItemDir, expectedItemDir)) return false;',
+    '        const realTarget = fs.realpathSync(resolvedTarget);',
+    '        const expectedTarget = path.join(realItemDir, fileName);',
+    '        if (!isSamePath(realTarget, expectedTarget)) return false;',
+    '        return fs.statSync(realTarget).isFile();',
+    '      } catch {',
+    '        return false;',
+    '      }',
+    '    }',
+    '    return false;',
+    '  }',
+    '  const relSkills = path.relative(SKILLS_DIR, resolvedTarget);',
+    "  if (relSkills && relSkills !== '.' && !relSkills.startsWith('..') && !path.isAbsolute(relSkills)) {",
+    '    const parts = relSkills.split(path.sep);',
+    '    if (parts.length !== 2) return false;',
+    '    const [skillDirName, fileName] = parts;',
+    '    if (!MANAGED_SKILL_DIR_RE.test(skillDirName) || fileName !== SKILL_FILE_NAME) return false;',
+    '    try {',
+    '      const realWorkspace = fs.realpathSync(WORKSPACE_DIR);',
+    "      const expectedAgents = path.join(realWorkspace, '" + ACP_AGENTS_DIR_NAME + "');",
+    '      const realAgents = fs.realpathSync(AGENTS_DIR);',
+    '      if (!isSamePath(realAgents, expectedAgents)) return false;',
+    "      const expectedSkills = path.join(realAgents, '" + ACP_SKILLS_DIR_NAME + "');",
+    '      const realSkills = fs.realpathSync(SKILLS_DIR);',
+    '      if (!isSamePath(realSkills, expectedSkills)) return false;',
+    '      const expectedSkillDir = path.join(realSkills, skillDirName);',
+    '      const realSkillDir = fs.realpathSync(path.join(SKILLS_DIR, skillDirName));',
+    '      if (!isSamePath(realSkillDir, expectedSkillDir)) return false;',
+    '      const realTarget = fs.realpathSync(resolvedTarget);',
+    '      const expectedTarget = path.join(realSkillDir, fileName);',
+    '      if (!isSamePath(realTarget, expectedTarget)) return false;',
+    '      return fs.statSync(realTarget).isFile();',
+    '    } catch {',
+    '      return false;',
+    '    }',
+    '  }',
+    '  return false;',
+    '}',
+    'function evaluate(rawText) {',
+    '  let payload;',
+    '  try {',
+    '    payload = JSON.parse(rawText);',
+    '  } catch {',
+    '    return false;',
+    '  }',
+    '  const rec = asRecord(payload);',
+    '  if (!rec) return false;',
+    '  const toolName = extractToolName(rec);',
+    '  if (!ALLOWED_READ_TOOLS.has(toolName)) return false;',
+    '  const targetPath = extractTargetPath(rec);',
+    '  if (!targetPath) return false;',
+    '  return isAllowedPromptLibraryRead(targetPath);',
+    '}',
+    '',
+    "let buffer = '';",
     'let emitted = false;',
     'let timer = null;',
-    'function emit() {',
+    'function scheduleTimer() {',
+    '  if (timer !== null) clearTimeout(timer);',
+    '  timer = setTimeout(finish, INPUT_IDLE_TIMEOUT_MS);',
+    '}',
+    'function emit(allow) {',
     '  if (emitted) return;',
     '  emitted = true;',
-    '  try {',
-    "    process.stdout.write(JSON.stringify({ decision: 'deny', reason: REASON }) + '\\n');",
-    '  } catch {',
-    '    // 输出失败也无法继续，静默退出。',
-    '  }',
-    '}',
-    'function finish() {',
     '  if (timer !== null) {',
     '    clearTimeout(timer);',
     '    timer = null;',
     '  }',
-    '  emit();',
+    '  try {',
+    '    const out = allow',
+    "      ? JSON.stringify({ decision: 'allow' })",
+    "      : JSON.stringify({ decision: 'deny', reason: REASON });",
+    "    process.stdout.write(out + '\\n');",
+    '  } catch {',
+    '    // 输出失败也无法继续，静默退出。',
+    '  }',
     '  try {',
     '    process.stdin.destroy();',
     '  } catch {',
@@ -111,12 +329,32 @@ export const ACP_DENY_TOOLS_SCRIPT_SOURCE: string =
     '  }',
     '  process.exitCode = 0;',
     '}',
-    "process.stdin.on('data', () => {});",
-    "process.stdin.on('error', () => {});",
-    "process.stdin.on('end', finish);",
-    "process.stdin.on('close', finish);",
-    '// 兜底：宿主可能不关闭 stdin，超时后直接应答并释放句柄。',
-    'timer = setTimeout(finish, 1000);',
+    'function finish() {',
+    '  if (emitted) return;',
+    '  let allow = false;',
+    '  try {',
+    '    allow = evaluate(buffer);',
+    '  } catch {',
+    '    allow = false;',
+    '  }',
+    '  emit(allow);',
+    '}',
+    'try {',
+    "  process.stdin.setEncoding('utf8');",
+    "  process.stdin.on('data', (chunk) => {",
+    '    if (emitted) return;',
+    "    buffer += typeof chunk === 'string' ? chunk : String(chunk);",
+    '    scheduleTimer();',
+    '    if (buffer.length > MAX_INPUT_BYTES) finish();',
+    '  });',
+    "  process.stdin.on('end', finish);",
+    "  process.stdin.on('close', finish);",
+    "  process.stdin.on('error', finish);",
+    '  // 兜底：宿主可能不关闭 stdin，超时后直接应答并释放句柄。',
+    '  scheduleTimer();',
+    '} catch {',
+    '  emit(false);',
+    '}',
   ].join('\n') + '\n';
 
 /**
@@ -781,4 +1019,410 @@ export function cleanupStaleTailDispatches(
     }
   }
   return removed;
+}
+
+/* ------------------------------------------------------------------ *
+ * 第 4 区：按需工具提示词库（`<workspaceDir>/prompt-library/`）
+ * ------------------------------------------------------------------ */
+
+/** 单条待落盘工具提示词（调用方传入已完成安全 ID 归一化与启停筛选的条目）。 */
+export interface SyncWorkspaceToolPromptsItem {
+  id: string;
+  content: string;
+  /** 可选条目标题（`skill_format` / `native_skill` 模式生成 YAML frontmatter 时使用）。 */
+  name?: string;
+  /** 可选触发说明（`skill_format` / `native_skill` 模式生成 YAML frontmatter 时使用）。 */
+  description?: string;
+}
+
+/** 同步某作用域工具提示词目录后的脱敏统计结果（不含任何正文）。 */
+export interface SyncWorkspaceToolPromptsResult {
+  scopeDir: string;
+  writtenCount: number;
+  deletedCount: number;
+  activeCount: number;
+}
+
+/** 同步工作区工具提示词的可选参数。 */
+export interface SyncWorkspaceToolPromptsOptions {
+  preserveExistingIds?: ReadonlySet<string>;
+  /** 暴露模式（缺省 `'standard'`，保持向后兼容）。 */
+  mode?: ToolPromptExposureMode;
+  /** 读取策略（缺省 `'always'`，决定 `SKILL.md` YAML frontmatter 的 description 语义）。 */
+  readPolicy?: ToolPromptReadPolicy;
+  /**
+   * 非 `native_skill` 模式下是否同时清理工作区 `.agents/skills/agy-tp-*` 托管目录。
+   * 默认 `false`（兼容单测只调局部 scope），由 Store 同步活跃作用域时显式传 `true`。
+   */
+  cleanNativeSkills?: boolean;
+}
+
+/** 工具提示词库根目录绝对路径（`<workspaceDir>/prompt-library`）。 */
+export function resolvePromptLibraryDir(workspaceDir: string): string {
+  const root = resolveWorkspaceRoot(workspaceDir);
+  return path.join(root, ACP_PROMPT_LIBRARY_DIR_NAME);
+}
+
+/** 工作区原生 Skill 根目录绝对路径（`<workspaceDir>/.agents/skills`）。 */
+export function resolveManagedSkillsDir(workspaceDir: string): string {
+  const root = resolveWorkspaceRoot(workspaceDir);
+  return path.join(root, ACP_AGENTS_DIR_NAME, ACP_SKILLS_DIR_NAME);
+}
+
+/** 计算作用域子目录名（`global` 或 `chat-<sha256(chatKey).slice(0,16)>`）。 */
+export function resolvePromptLibraryScopeDirName(
+  scope: 'global' | 'chat',
+  chatKey?: string,
+): string {
+  const key = typeof chatKey === 'string' ? chatKey.trim() : '';
+  if (scope === 'chat' && key) {
+    const digest = createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 16);
+    return ACP_PROMPT_LIBRARY_CHAT_PREFIX + digest;
+  }
+  return ACP_PROMPT_LIBRARY_GLOBAL_SCOPE;
+}
+
+/** 计算指定作用域的工具提示词落盘目录绝对路径。 */
+export function resolvePromptLibraryScopeDir(
+  workspaceDir: string,
+  scope: 'global' | 'chat',
+  chatKey?: string,
+): string {
+  return path.join(
+    resolvePromptLibraryDir(workspaceDir),
+    resolvePromptLibraryScopeDirName(scope, chatKey),
+  );
+}
+
+/** 清理 `<scopeDir>` 中多余的扁平 `.md`、`<id>/SKILL.md` 子目录与 `.tmp-` 临时文件。 */
+function cleanupPromptLibraryScopeDir(
+  scopeDir: string,
+  keepFlatFiles: ReadonlySet<string>,
+  keepSkillDirs: ReadonlySet<string>,
+): number {
+  if (!fs.existsSync(scopeDir)) return 0;
+  let deletedCount = 0;
+  let entries: fs.Dirent[] = [];
+  try {
+    entries = fs.readdirSync(scopeDir, { withFileTypes: true });
+  } catch {
+    entries = [];
+  }
+  for (const entry of entries) {
+    const fullPath = path.join(scopeDir, entry.name);
+    if (entry.isFile()) {
+      const isMd = entry.name.endsWith('.md');
+      const isTmp = entry.name.startsWith('.tmp-');
+      if (!isMd && !isTmp) continue;
+      if (isMd && keepFlatFiles.has(entry.name)) continue;
+      try {
+        fs.rmSync(fullPath, { force: true });
+        deletedCount += 1;
+      } catch {
+        // 单个文件清理失败不影响其余条目。
+      }
+      continue;
+    }
+    if (entry.isDirectory() && TOOL_PROMPT_SAFE_ID_RE.test(entry.name)) {
+      if (keepSkillDirs.has(entry.name)) continue;
+      try {
+        fs.rmSync(fullPath, { recursive: true, force: true });
+        deletedCount += 1;
+      } catch {
+        // 单个目录清理失败不影响其余条目。
+      }
+    }
+  }
+  if (keepFlatFiles.size === 0 && keepSkillDirs.size === 0) {
+    try {
+      fs.rmdirSync(scopeDir);
+    } catch {
+      // 非空或被占用时忽略。
+    }
+  }
+  return deletedCount;
+}
+
+/**
+ * 清理工作区 `.agents/skills/` 下本插件托管的 `agy-tp-*` 目录（绝不碰用户自建 skill）。
+ */
+export function clearWorkspaceManagedSkills(workspaceDir: string): number {
+  const skillsDir = resolveManagedSkillsDir(workspaceDir);
+  if (!fs.existsSync(skillsDir)) return 0;
+  let deletedCount = 0;
+  let entries: fs.Dirent[] = [];
+  try {
+    entries = fs.readdirSync(skillsDir, { withFileTypes: true });
+  } catch {
+    entries = [];
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !MANAGED_SKILL_DIR_RE.test(entry.name)) continue;
+    try {
+      fs.rmSync(path.join(skillsDir, entry.name), { recursive: true, force: true });
+      deletedCount += 1;
+    } catch {
+      // 忽略单个清理失败。
+    }
+  }
+  try {
+    fs.rmdirSync(skillsDir);
+  } catch {
+    // 非空（如存在用户自建 skill）时保留目录。
+  }
+  return deletedCount;
+}
+
+/**
+ * 原子同步指定作用域的按需工具提示词文件（支持 A/B/C 三档暴露模式）。
+ *
+ * 契约：
+ * - `'standard'`（方案 A）：`<workspaceDir>/prompt-library/<scopeDir>/<safeId>.md`；
+ * - `'skill_format'`（方案 B）：`<workspaceDir>/prompt-library/<scopeDir>/<safeId>/SKILL.md`（带标准 YAML 头）；
+ * - `'native_skill'`（方案 C）：`<workspaceDir>/.agents/skills/agy-tp-<safeId>/SKILL.md`（宿主原生 `<skills>` 发现）；
+ * - 内容一致时跳过写盘（不抖动 mtime），变化时以 `0o600` 原子写入；
+ * - 多余/已关闭/已删除/旧模式残留的文件与目录立即物理清理（`.agents/skills/` 仅管理 `agy-tp-*`）。
+ */
+export function syncWorkspaceToolPrompts(
+  workspaceDir: string,
+  scope: 'global' | 'chat',
+  items: SyncWorkspaceToolPromptsItem[],
+  chatKey?: string,
+  options?: SyncWorkspaceToolPromptsOptions,
+): SyncWorkspaceToolPromptsResult {
+  const mode = resolveToolPromptMode(options?.mode);
+  const readPolicy = resolveToolPromptReadPolicy(options?.readPolicy);
+  const scopeDir = resolvePromptLibraryScopeDir(workspaceDir, scope, chatKey);
+  const preserveExistingIds = options?.preserveExistingIds;
+
+  const validItems: Array<{
+    id: string;
+    name?: string;
+    description?: string;
+    content: string;
+  }> = [];
+  const seenIds = new Set<string>();
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || typeof item.id !== 'string' || typeof item.content !== 'string') continue;
+    const id = item.id.trim();
+    if (!TOOL_PROMPT_SAFE_ID_RE.test(id)) continue;
+    if (item.content.trim().length === 0) continue;
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+    validItems.push({
+      id,
+      ...(typeof item.name === 'string' ? { name: item.name } : {}),
+      ...(typeof item.description === 'string' ? { description: item.description } : {}),
+      content: item.content,
+    });
+  }
+
+  let writtenCount = 0;
+  let deletedCount = 0;
+
+  if (mode === 'native_skill') {
+    // 方案 C：清理旧 prompt-library 作用域文件，并把启用条目写入 `.agents/skills/agy-tp-<id>/SKILL.md`。
+    deletedCount += cleanupPromptLibraryScopeDir(scopeDir, new Set(), new Set());
+    const skillsDir = resolveManagedSkillsDir(workspaceDir);
+
+    if (validItems.length === 0) {
+      deletedCount += clearWorkspaceManagedSkills(workspaceDir);
+      return { scopeDir: skillsDir, writtenCount, deletedCount, activeCount: 0 };
+    }
+
+    fs.mkdirSync(skillsDir, { recursive: true });
+    const desiredDirs = new Set<string>();
+    for (const entry of validItems) {
+      const dirName = ACP_MANAGED_SKILL_PREFIX + entry.id;
+      desiredDirs.add(dirName);
+      const skillDir = path.join(skillsDir, dirName);
+      const filePath = path.join(skillDir, ACP_SKILL_FILE_NAME);
+      if (preserveExistingIds?.has(entry.id) && fs.existsSync(filePath)) {
+        continue;
+      }
+      const rendered = formatToolPromptSkillDocument(entry, {
+        skillNamePrefix: ACP_MANAGED_SKILL_PREFIX,
+        readPolicy,
+      });
+      let unchanged = false;
+      try {
+        unchanged = fs.readFileSync(filePath, 'utf8') === rendered;
+      } catch {
+        unchanged = false;
+      }
+      if (!unchanged) {
+        writeFileAtomic(filePath, rendered, 0o600);
+        writtenCount += 1;
+      }
+    }
+
+    let existing: fs.Dirent[] = [];
+    try {
+      existing = fs.readdirSync(skillsDir, { withFileTypes: true });
+    } catch {
+      existing = [];
+    }
+    for (const entry of existing) {
+      if (!entry.isDirectory() || !MANAGED_SKILL_DIR_RE.test(entry.name)) continue;
+      if (desiredDirs.has(entry.name)) continue;
+      try {
+        fs.rmSync(path.join(skillsDir, entry.name), { recursive: true, force: true });
+        deletedCount += 1;
+      } catch {
+        // 单个清理失败不影响其余条目。
+      }
+    }
+
+    return {
+      scopeDir: skillsDir,
+      writtenCount,
+      deletedCount,
+      activeCount: validItems.length,
+    };
+  }
+
+  // 非 native_skill 模式：按需清理托管的 `.agents/skills/agy-tp-*`，避免切换模式后残留。
+  if (options?.cleanNativeSkills === true) {
+    deletedCount += clearWorkspaceManagedSkills(workspaceDir);
+  }
+
+  if (validItems.length === 0) {
+    deletedCount += cleanupPromptLibraryScopeDir(scopeDir, new Set(), new Set());
+    return { scopeDir, writtenCount, deletedCount, activeCount: 0 };
+  }
+
+  fs.mkdirSync(scopeDir, { recursive: true });
+
+  if (mode === 'skill_format') {
+    const keepSkillDirs = new Set<string>();
+    for (const entry of validItems) {
+      keepSkillDirs.add(entry.id);
+      const filePath = path.join(scopeDir, entry.id, ACP_SKILL_FILE_NAME);
+      if (preserveExistingIds?.has(entry.id) && fs.existsSync(filePath)) {
+        continue;
+      }
+      const rendered = formatToolPromptSkillDocument(entry, { readPolicy });
+      let unchanged = false;
+      try {
+        unchanged = fs.readFileSync(filePath, 'utf8') === rendered;
+      } catch {
+        unchanged = false;
+      }
+      if (!unchanged) {
+        writeFileAtomic(filePath, rendered, 0o600);
+        writtenCount += 1;
+      }
+    }
+    deletedCount += cleanupPromptLibraryScopeDir(scopeDir, new Set(), keepSkillDirs);
+    return {
+      scopeDir,
+      writtenCount,
+      deletedCount,
+      activeCount: validItems.length,
+    };
+  }
+
+  // 默认方案 A：`<scopeDir>/<safeId>.md`
+  const keepFlatFiles = new Set<string>();
+  for (const entry of validItems) {
+    const fileName = entry.id + '.md';
+    keepFlatFiles.add(fileName);
+    const filePath = path.join(scopeDir, fileName);
+    if (preserveExistingIds?.has(entry.id) && fs.existsSync(filePath)) {
+      continue;
+    }
+    let unchanged = false;
+    try {
+      unchanged = fs.readFileSync(filePath, 'utf8') === entry.content;
+    } catch {
+      unchanged = false;
+    }
+    if (!unchanged) {
+      writeFileAtomic(filePath, entry.content, 0o600);
+      writtenCount += 1;
+    }
+  }
+  deletedCount += cleanupPromptLibraryScopeDir(scopeDir, keepFlatFiles, new Set());
+
+  return {
+    scopeDir,
+    writtenCount,
+    deletedCount,
+    activeCount: validItems.length,
+  };
+}
+
+/** 清理指定作用域的全部工具提示词文件（如对话重置回跟随全局时调用）。 */
+export function clearWorkspaceToolPromptScope(
+  workspaceDir: string,
+  scope: 'global' | 'chat',
+  chatKey?: string,
+): number {
+  return syncWorkspaceToolPrompts(workspaceDir, scope, [], chatKey).deletedCount;
+}
+
+/** 原子写入单条工具提示词文件（内容一致时跳过写盘，返回是否实际写入；支持 A/B/C 三档模式）。 */
+export function writeWorkspaceToolPromptFile(
+  workspaceDir: string,
+  scope: 'global' | 'chat',
+  id: string,
+  content: string,
+  chatKey?: string,
+  options?: {
+    mode?: ToolPromptExposureMode;
+    readPolicy?: ToolPromptReadPolicy;
+    name?: string;
+    description?: string;
+  },
+): boolean {
+  const safeId = typeof id === 'string' ? id.trim() : '';
+  if (!TOOL_PROMPT_SAFE_ID_RE.test(safeId)) {
+    throw new Error('tool prompt id 格式非法');
+  }
+  const mode = resolveToolPromptMode(options?.mode);
+  const readPolicy = resolveToolPromptReadPolicy(options?.readPolicy);
+  let filePath: string;
+  let payload: string;
+  if (mode === 'native_skill') {
+    filePath = path.join(
+      resolveManagedSkillsDir(workspaceDir),
+      ACP_MANAGED_SKILL_PREFIX + safeId,
+      ACP_SKILL_FILE_NAME,
+    );
+    payload = formatToolPromptSkillDocument(
+      {
+        id: safeId,
+        ...(typeof options?.name === 'string' ? { name: options.name } : {}),
+        ...(typeof options?.description === 'string' ? { description: options.description } : {}),
+        content,
+      },
+      { skillNamePrefix: ACP_MANAGED_SKILL_PREFIX, readPolicy },
+    );
+  } else if (mode === 'skill_format') {
+    filePath = path.join(
+      resolvePromptLibraryScopeDir(workspaceDir, scope, chatKey),
+      safeId,
+      ACP_SKILL_FILE_NAME,
+    );
+    payload = formatToolPromptSkillDocument(
+      {
+        id: safeId,
+        ...(typeof options?.name === 'string' ? { name: options.name } : {}),
+        ...(typeof options?.description === 'string' ? { description: options.description } : {}),
+        content,
+      },
+      { readPolicy },
+    );
+  } else {
+    const scopeDir = resolvePromptLibraryScopeDir(workspaceDir, scope, chatKey);
+    filePath = path.join(scopeDir, safeId + '.md');
+    payload = content;
+  }
+  try {
+    if (fs.readFileSync(filePath, 'utf8') === payload) return false;
+  } catch {
+    // 文件不存在或不可读：继续写入。
+  }
+  writeFileAtomic(filePath, payload, 0o600);
+  return true;
 }

@@ -27,7 +27,10 @@ import {
   createEmptyPromptLayersConfig,
   getCompiledStats,
   getEffectiveCompiled,
+  getEnabledToolPrompts,
   normalizePromptLayersConfig,
+  resolveToolPromptMode,
+  resolveToolPromptReadPolicy,
   validatePromptLayersConfig,
   type AcpPromptLayersApiPayload,
   type AcpPromptLayersChatOverride,
@@ -36,12 +39,18 @@ import {
   type AcpPromptLayersConfig,
   type PromptLayersCompiledSections,
   type PromptLayersScope,
+  type ToolPromptSyncRequest,
 } from '../shared/prompt-layers.js';
 import type { AcpKeepAliveConfig } from '../shared/protocol.js';
 import { writeJsonAtomicSync } from '../shared/atomic-fs.js';
 import {
   ACP_WORKSPACE_DIR_NAME,
   DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND,
+  clearWorkspaceToolPromptScope,
+  resolvePromptLibraryScopeDir,
+  syncWorkspaceToolPrompts,
+  writeWorkspaceToolPromptFile,
+  type SyncWorkspaceToolPromptsResult,
 } from '../acp-driver/workspace-guard.js';
 
 /* ------------------------------------------------------------------ *
@@ -177,6 +186,7 @@ function normalizeChatOverrideLabel(raw: unknown): string {
 function normalizeStoredChatOverride(
   raw: unknown,
   now: () => number,
+  scopeDir?: string,
 ): AcpPromptLayersChatOverride | null {
   if (!isPlainObject(raw)) return null;
   const configRaw = isPlainObject(raw.config) ? raw.config : raw;
@@ -187,7 +197,7 @@ function normalizeStoredChatOverride(
     return null;
   }
   // 体积校验失败（含手工改坏的超限文件）同样跳过：绝不让坏覆盖项污染运行期。
-  if (!validatePromptLayersConfig(config).ok) return null;
+  if (!validatePromptLayersConfig(config, scopeDir ? { scopeDir } : undefined).ok) return null;
   const updatedRaw = Number(raw.updatedAt);
   const updatedAt =
     Number.isFinite(updatedRaw) && updatedRaw > 0 ? Math.trunc(updatedRaw) : now();
@@ -370,6 +380,15 @@ export class AcpPromptLayersStore {
   private readonly pendingManualChats = new Set<string>();
   /** `chatKey` -> 距上次尾部投递的轮数（纯内存，绝不落盘）。 */
   private readonly tailTurnsByChat = new Map<string, number>();
+  /**
+   * 按作用域缓存前端临发包同步过来的宏展开后内容（纯内存，绝不落盘到 JSON）。
+   *
+   * 键：`'global'` 或 `'chat:<chatKey>'`；值：`Map<safeId, expandedContent>`。
+   * 这样每轮 `handleChatCompletion` 触发 `syncToolPromptFiles` 时不会用未展开的
+   * 原始模板覆写掉刚刚同步的宏展开 `.md`；当 `save()` 修改某条原始模板或停用该条目时，
+   * 会自动失效该条目的展开缓存并用新模板重新同步磁盘。
+   */
+  private readonly expandedToolPromptsByScope = new Map<string, Map<string, string>>();
 
   constructor(options: AcpPromptLayersStoreOptions) {
     const dir = String(options?.pluginDataDir ?? '').trim();
@@ -477,14 +496,256 @@ export class AcpPromptLayersStore {
     return entries;
   }
 
-  /** 某个作用域的三区实际生效文本（含 Raw 直通）。 */
-  getEffectiveSections(chatKey?: string): PromptLayersCompiledSections {
-    return getEffectiveCompiled(this.getConfig(chatKey));
+  /** 解析某个 chatKey 实际生效的作用域、真实落盘目录与内存缓存键。 */
+  private resolveEffectiveToolScope(chatKey?: string): {
+    scope: PromptLayersScope;
+    chatKey: string;
+    scopeDir: string;
+    cacheKey: string;
+  } {
+    const key = this.resolveOptionalChatKey(chatKey);
+    if (key && this.chatOverrides.has(key)) {
+      return {
+        scope: 'chat',
+        chatKey: key,
+        scopeDir: resolvePromptLibraryScopeDir(this.workspaceDir, 'chat', key),
+        cacheKey: 'chat:' + key,
+      };
+    }
+    return {
+      scope: 'global',
+      chatKey: '',
+      scopeDir: resolvePromptLibraryScopeDir(this.workspaceDir, 'global'),
+      cacheKey: 'global',
+    };
   }
 
-  /** 某个作用域的三区生效体积统计。 */
+  /** 某个作用域按需工具提示词的真实宿主机落盘目录绝对路径。 */
+  getToolPromptScopeDir(chatKey?: string): string {
+    return this.resolveEffectiveToolScope(chatKey).scopeDir;
+  }
+
+  /** 某个作用域的三区实际生效文本（含 Raw 直通与 AGENTS.md 尾部纯静态工具目录）。 */
+  getEffectiveSections(chatKey?: string): PromptLayersCompiledSections {
+    const scopeInfo = this.resolveEffectiveToolScope(chatKey);
+    return getEffectiveCompiled(this.getConfig(chatKey), { scopeDir: scopeInfo.scopeDir });
+  }
+
+  /** 某个作用域的最终 AGENTS.md 文本（已按需追加静态工具目录）。 */
+  getEffectiveAgentsWithTools(chatKey?: string): string {
+    return this.getEffectiveSections(chatKey).agents;
+  }
+
+  /** 某个作用域的三区生效体积统计（agentsBytes 已含静态工具目录字节）。 */
   getCompiledInfo(chatKey?: string): AcpPromptLayersCompiledInfo {
-    return getCompiledStats(this.getConfig(chatKey));
+    const scopeInfo = this.resolveEffectiveToolScope(chatKey);
+    return getCompiledStats(this.getConfig(chatKey), { scopeDir: scopeInfo.scopeDir });
+  }
+
+  /**
+   * 同步某个作用域的按需工具提示词 `.md` 文件到工作区 `prompt-library/<scopeDir>/`。
+   *
+   * - 优先保留内存中已由前端临发包同步的宏展开内容，绝不盲目用未展开模板覆写；
+   * - 可选传入 `expandedOverrides` 更新部分条目的宏展开内容；
+   * - 已关闭 / 已删除的条目立即物理移除。
+   */
+  syncToolPromptFiles(
+    chatKey?: string,
+    expandedOverrides?: Map<string, string> | Record<string, string>,
+    forceOverwriteIds?: ReadonlySet<string>,
+  ): SyncWorkspaceToolPromptsResult {
+    const scopeInfo = this.resolveEffectiveToolScope(chatKey);
+    const config = this.getConfig(chatKey);
+    const mode = resolveToolPromptMode(config.toolPromptMode);
+    const readPolicy = resolveToolPromptReadPolicy(config.toolPromptReadPolicy);
+    const enabledItems = getEnabledToolPrompts(config.toolPrompts);
+
+    let scopeCache = this.expandedToolPromptsByScope.get(scopeInfo.cacheKey);
+    if (expandedOverrides) {
+      if (!scopeCache) {
+        scopeCache = new Map<string, string>();
+        this.expandedToolPromptsByScope.set(scopeInfo.cacheKey, scopeCache);
+      }
+      const isMap = expandedOverrides instanceof Map;
+      for (const item of enabledItems) {
+        const value = isMap
+          ? expandedOverrides.get(item.id)
+          : expandedOverrides[item.id];
+        if (typeof value === 'string' && value.trim().length > 0) {
+          scopeCache.set(item.id, value);
+        }
+      }
+    }
+
+    const preserveExistingIds = new Set<string>();
+    const itemsToWrite = enabledItems.map((item) => {
+      const cached = scopeCache?.get(item.id);
+      if (cached === undefined && !forceOverwriteIds?.has(item.id)) {
+        // 服务端重启后内存展开缓存为空：若磁盘上已存在该文件（上次宏展开落盘），
+        // 保留磁盘内容不盲目用未展开模板覆写；若文件缺失、模板或模式变更则强制写入。
+        preserveExistingIds.add(item.id);
+      }
+      return {
+        id: item.id,
+        name: item.name,
+        description: item.description,
+        content: cached ?? item.content,
+      };
+    });
+
+    return syncWorkspaceToolPrompts(
+      this.workspaceDir,
+      scopeInfo.scope,
+      itemsToWrite,
+      scopeInfo.chatKey || undefined,
+      {
+        mode,
+        readPolicy,
+        cleanNativeSkills: true,
+        ...(preserveExistingIds.size > 0 ? { preserveExistingIds } : {}),
+      },
+    );
+  }
+
+  /**
+   * 处理前端临发包宏展开同步请求（`POST /ui/acp/prompt-layers/tool-prompts/sync`）。
+   *
+   * 红线：
+   * - 只接受当前生效作用域配置中已存在且 `enabled === true` 的 `id`（非白名单 ID 立即拒绝）；
+   * - 只原子更新 `<workspaceDir>/prompt-library/<scopeDir>/<id>.md`；
+   * - 绝不触碰 `AGENTS.md`，绝不修改 `acp-prompt-layers.json` 原始模板。
+   */
+  syncToolPromptsExpanded(input: ToolPromptSyncRequest): {
+    ok: true;
+    updatedCount: number;
+    scopeDir: string;
+  } {
+    if (!isPlainObject(input) || !Array.isArray(input.items)) {
+      throw new AcpPromptLayersStoreError({
+        code: 'INVALID_CONFIG',
+        message: '工具提示词同步载荷无效：缺少 items 数组。',
+        agentsBytes: 0,
+        maxBytes: ACP_PROMPT_LAYERS_MAX_BYTES,
+      });
+    }
+    const reqChatKey = this.resolveOptionalChatKey(input.chatKey);
+    const scopeInfo = this.resolveEffectiveToolScope(reqChatKey || undefined);
+    const effectiveConfig = this.getConfig(reqChatKey || undefined);
+    const mode = resolveToolPromptMode(effectiveConfig.toolPromptMode);
+    const readPolicy = resolveToolPromptReadPolicy(effectiveConfig.toolPromptReadPolicy);
+    const enabledItems = getEnabledToolPrompts(effectiveConfig.toolPrompts);
+    const enabledById = new Map(enabledItems.map((item) => [item.id, item] as const));
+
+    const validated: Array<{ id: string; content: string }> = [];
+    for (const rawItem of input.items) {
+      if (!isPlainObject(rawItem)) {
+        throw new AcpPromptLayersStoreError({
+          code: 'INVALID_CONFIG',
+          message: '工具提示词同步条目格式无效。',
+          agentsBytes: 0,
+          maxBytes: ACP_PROMPT_LAYERS_MAX_BYTES,
+        });
+      }
+      const id = typeof rawItem.id === 'string' ? rawItem.id.trim() : '';
+      const content = typeof rawItem.content === 'string' ? rawItem.content : '';
+      if (!id || !enabledById.has(id)) {
+        throw new AcpPromptLayersStoreError({
+          code: 'INVALID_CONFIG',
+          message: '工具提示词同步被拒绝：包含未启用或不在白名单内的条目 ID。',
+          agentsBytes: 0,
+          maxBytes: ACP_PROMPT_LAYERS_MAX_BYTES,
+        });
+      }
+      if (content.trim().length === 0) continue;
+      validated.push({ id, content });
+    }
+
+    let scopeCache = this.expandedToolPromptsByScope.get(scopeInfo.cacheKey);
+    if (!scopeCache) {
+      scopeCache = new Map<string, string>();
+      this.expandedToolPromptsByScope.set(scopeInfo.cacheKey, scopeCache);
+    }
+
+    let updatedCount = 0;
+    for (const entry of validated) {
+      const meta = enabledById.get(entry.id);
+      scopeCache.set(entry.id, entry.content);
+      const written = writeWorkspaceToolPromptFile(
+        this.workspaceDir,
+        scopeInfo.scope,
+        entry.id,
+        entry.content,
+        scopeInfo.chatKey || undefined,
+        {
+          mode,
+          readPolicy,
+          ...(meta ? { name: meta.name, description: meta.description } : {}),
+        },
+      );
+      if (written) updatedCount += 1;
+    }
+
+    return {
+      ok: true,
+      updatedCount,
+      scopeDir: scopeInfo.scopeDir,
+    };
+  }
+
+  /** 保存变更某作用域配置后，按原始模板/元数据/模式差异清理失效缓存，并返回需强制重写磁盘的条目 ID 集合。 */
+  private invalidateChangedToolPromptExpandedCache(
+    cacheKey: string,
+    previousConfig: AcpPromptLayersConfig,
+    nextConfig: AcpPromptLayersConfig,
+  ): Set<string> {
+    const prevMode = resolveToolPromptMode(previousConfig.toolPromptMode);
+    const nextMode = resolveToolPromptMode(nextConfig.toolPromptMode);
+    const modeChanged = prevMode !== nextMode;
+    const prevReadPolicy = resolveToolPromptReadPolicy(previousConfig.toolPromptReadPolicy);
+    const nextReadPolicy = resolveToolPromptReadPolicy(nextConfig.toolPromptReadPolicy);
+    const readPolicyChanged = prevReadPolicy !== nextReadPolicy;
+
+    const prevById = new Map<
+      string,
+      { content: string; name: string; description: string }
+    >();
+    for (const item of previousConfig.toolPrompts ?? []) {
+      prevById.set(item.id, {
+        content: item.content,
+        name: item.name,
+        description: item.description,
+      });
+    }
+    const nextEnabledById = new Map<string, string>();
+    const changedIds = new Set<string>();
+    for (const item of getEnabledToolPrompts(nextConfig.toolPrompts)) {
+      nextEnabledById.set(item.id, item.content);
+      const prev = prevById.get(item.id);
+      if (
+        modeChanged ||
+        readPolicyChanged ||
+        !prev ||
+        prev.content !== item.content ||
+        (nextMode !== 'standard' &&
+          (prev.name !== item.name || prev.description !== item.description))
+      ) {
+        changedIds.add(item.id);
+      }
+    }
+    const cache = this.expandedToolPromptsByScope.get(cacheKey);
+    if (cache && cache.size > 0) {
+      for (const id of Array.from(cache.keys())) {
+        const nextContent = nextEnabledById.get(id);
+        const prev = prevById.get(id);
+        if (nextContent === undefined || !prev || prev.content !== nextContent) {
+          cache.delete(id);
+        }
+      }
+      if (cache.size === 0) {
+        this.expandedToolPromptsByScope.delete(cacheKey);
+      }
+    }
+    return changedIds;
   }
 
   /** 是否由旧 `acpKeepAlive` 迁移而来（落盘标记，跨重启保持）。 */
@@ -524,7 +785,13 @@ export class AcpPromptLayersStore {
       });
     }
     const normalized = normalizePromptLayersConfig(input);
-    const validation = validatePromptLayersConfig(normalized);
+    const chatKey = this.resolveOptionalChatKey(options?.chatKey);
+    const isChatScope = options?.scope === 'chat' && Boolean(chatKey);
+    const targetScopeDir = isChatScope
+      ? resolvePromptLibraryScopeDir(this.workspaceDir, 'chat', chatKey)
+      : resolvePromptLibraryScopeDir(this.workspaceDir, 'global');
+
+    const validation = validatePromptLayersConfig(normalized, { scopeDir: targetScopeDir });
     if (!validation.ok) {
       throw new AcpPromptLayersStoreError({
         code: validation.code === 'AGENTS_MD_TOO_LARGE' ? 'AGENTS_MD_TOO_LARGE' : 'INVALID_CONFIG',
@@ -534,10 +801,10 @@ export class AcpPromptLayersStore {
       });
     }
 
-    const chatKey = this.resolveOptionalChatKey(options?.chatKey);
-    if (options?.scope === 'chat' && chatKey) {
+    if (isChatScope) {
       // 保存前该对话的生效值（未定制时即全局默认），供控制器精确判定刷新。
-      const previousSections = getEffectiveCompiled(this.getConfig(chatKey));
+      const previousConfig = this.getConfig(chatKey);
+      const previousSections = this.getEffectiveSections(chatKey);
       const previousEntry = this.chatOverrides.get(chatKey);
       const label =
         normalizeChatOverrideLabel(options?.label) || normalizeChatOverrideLabel(previousEntry?.label);
@@ -559,17 +826,28 @@ export class AcpPromptLayersStore {
           maxBytes: ACP_PROMPT_LAYERS_MAX_BYTES,
         });
       }
-      const nextSections = getEffectiveCompiled(normalized);
+      const changedToolIds = this.invalidateChangedToolPromptExpandedCache(
+        'chat:' + chatKey,
+        previousConfig,
+        normalized,
+      );
+      try {
+        this.syncToolPromptFiles(chatKey, undefined, changedToolIds);
+      } catch {
+        this.log('warn', 'chat tool prompt library sync failed');
+      }
+      const nextSections = getEffectiveCompiled(normalized, { scopeDir: targetScopeDir });
       return {
         config: clonePromptLayersConfig(normalized),
-        compiled: getCompiledStats(normalized),
+        compiled: getCompiledStats(normalized, { scopeDir: targetScopeDir }),
         sections: nextSections,
         previousEffectiveSystemPrompt: previousSections.systemPrompt,
         nextEffectiveSystemPrompt: nextSections.systemPrompt,
       };
     }
 
-    const previousSections = getEffectiveCompiled(this.config);
+    const previousGlobal = this.config;
+    const previousSections = getEffectiveCompiled(this.config, { scopeDir: targetScopeDir });
     try {
       this.persistConfig(normalized);
     } catch {
@@ -581,10 +859,20 @@ export class AcpPromptLayersStore {
       });
     }
     this.config = normalized;
-    const nextSections = getEffectiveCompiled(this.config);
+    const changedToolIds = this.invalidateChangedToolPromptExpandedCache(
+      'global',
+      previousGlobal,
+      normalized,
+    );
+    try {
+      this.syncToolPromptFiles(undefined, undefined, changedToolIds);
+    } catch {
+      this.log('warn', 'global tool prompt library sync failed');
+    }
+    const nextSections = getEffectiveCompiled(this.config, { scopeDir: targetScopeDir });
     return {
       config: clonePromptLayersConfig(this.config),
-      compiled: getCompiledStats(this.config),
+      compiled: getCompiledStats(this.config, { scopeDir: targetScopeDir }),
       sections: nextSections,
       previousEffectiveSystemPrompt: previousSections.systemPrompt,
       nextEffectiveSystemPrompt: nextSections.systemPrompt,
@@ -617,10 +905,11 @@ export class AcpPromptLayersStore {
     const copyFrom = options?.copyFrom === 'empty' ? 'empty' : options?.copyFrom === 'global' ? 'global' : '';
     const label = normalizeChatOverrideLabel(options?.label);
     if (existing && !copyFrom) {
-      const sections = getEffectiveCompiled(existing.config);
+      const chatScopeDir = resolvePromptLibraryScopeDir(this.workspaceDir, 'chat', key);
+      const sections = getEffectiveCompiled(existing.config, { scopeDir: chatScopeDir });
       return {
         config: clonePromptLayersConfig(existing.config),
-        compiled: getCompiledStats(existing.config),
+        compiled: getCompiledStats(existing.config, { scopeDir: chatScopeDir }),
         sections,
         previousEffectiveSystemPrompt: sections.systemPrompt,
         nextEffectiveSystemPrompt: sections.systemPrompt,
@@ -667,6 +956,12 @@ export class AcpPromptLayersStore {
         agentsBytes: getCompiledStats(existing.config).agentsBytes,
         maxBytes: ACP_PROMPT_LAYERS_MAX_BYTES,
       });
+    }
+    this.expandedToolPromptsByScope.delete('chat:' + key);
+    try {
+      clearWorkspaceToolPromptScope(this.workspaceDir, 'chat', key);
+    } catch {
+      this.log('warn', 'reset chat tool prompt library cleanup failed');
     }
     return { removed: true, previousEffectiveSystemPrompt };
   }
@@ -787,6 +1082,7 @@ export class AcpPromptLayersStore {
   reload(): AcpPromptLayersConfig {
     this.config = createEmptyPromptLayersConfig();
     this.chatOverrides.clear();
+    this.expandedToolPromptsByScope.clear();
     this.migratedFromLegacyKeepAlive = false;
     this.loadFromDisk();
     return this.getConfig();
@@ -916,12 +1212,14 @@ export class AcpPromptLayersStore {
         scope: 'chat',
         chatKey: scopeKey,
         hasOverride: this.hasChatOverride(scopeKey),
+        promptLibraryScopeDir: this.getToolPromptScopeDir(scopeKey),
         ...passthrough,
       };
     }
+    const globalScopeDir = resolvePromptLibraryScopeDir(this.workspaceDir, 'global');
     return {
       config: this.getGlobalConfig(),
-      compiled: getCompiledStats(this.config),
+      compiled: getCompiledStats(this.config, { scopeDir: globalScopeDir }),
       guardrailText: DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND,
       pendingManualTrigger: this.isPendingManualTrigger(extra?.chatKey),
       systemPromptNeedsSessionRefresh: extra?.systemPromptNeedsSessionRefresh === true,
@@ -929,6 +1227,7 @@ export class AcpPromptLayersStore {
       scope: 'global',
       chatKey: '',
       hasOverride: false,
+      promptLibraryScopeDir: globalScopeDir,
       ...passthrough,
     };
   }
@@ -964,7 +1263,8 @@ export class AcpPromptLayersStore {
           skipped += 1;
           continue;
         }
-        const entry = normalizeStoredChatOverride(rawEntry, this.now);
+        const chatScopeDir = resolvePromptLibraryScopeDir(this.workspaceDir, 'chat', key);
+        const entry = normalizeStoredChatOverride(rawEntry, this.now, chatScopeDir);
         if (!entry) {
           skipped += 1;
           continue;

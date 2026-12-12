@@ -38,8 +38,18 @@ import {
 import { AcpClient } from './acp-client.js';
 import {
   DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND,
+  DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND_WITH_MANDATORY_TOOLS,
+  DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND_WITH_ON_DEMAND_TOOLS,
   ensureAcpNarrativeWorkspace,
+  resolveNarrativeSystemPromptGuardrail,
+  type NarrativeToolGuardrailMode,
 } from './workspace-guard.js';
+
+const BUILTIN_GUARDRAIL_PREFIXES = [
+  DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND,
+  DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND_WITH_MANDATORY_TOOLS,
+  DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND_WITH_ON_DEMAND_TOOLS,
+] as const;
 
 /**
  * 归一化「自定义 systemPrompt 追加」文本。
@@ -51,10 +61,12 @@ function normalizeCustomSystemPromptAppend(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   let value = raw.trim();
   if (!value) return '';
-  const guard = DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND;
-  if (value === guard) return '';
-  if (value.startsWith(guard)) {
-    value = value.slice(guard.length).trim();
+  for (const guard of BUILTIN_GUARDRAIL_PREFIXES) {
+    if (value === guard) return '';
+    if (value.startsWith(guard)) {
+      value = value.slice(guard.length).trim();
+      break;
+    }
   }
   return value;
 }
@@ -62,11 +74,15 @@ function normalizeCustomSystemPromptAppend(raw: unknown): string {
 /**
  * 合成下发给 `session/new` 的 `systemPrompt.append`。
  *
- * 硬红线：无论 `customAppend` 传入什么，结果**永远**以内置 3 行禁工具护栏开头；
+ * 硬红线：无论 `customAppend` 传入什么，结果**永远**以内置叙事护栏开头；
  * 自定义内容只能追加在护栏之后，绝不允许覆盖护栏。
+ * 未传 `toolGuardrailMode` 或传 `'none'` 时与既有 3 行护栏逐字节一致。
  */
-export function composeNarrativeSystemPromptAppend(customAppend?: string): string {
-  const guard = DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND;
+export function composeNarrativeSystemPromptAppend(
+  customAppend?: string,
+  toolGuardrailMode: NarrativeToolGuardrailMode = 'none',
+): string {
+  const guard = resolveNarrativeSystemPromptGuardrail(toolGuardrailMode);
   const custom = normalizeCustomSystemPromptAppend(customAppend);
   return custom ? guard + '\n\n' + custom : guard;
 }
@@ -146,6 +162,8 @@ export class AcpSessionManager {
   private readonly workspaceDir: string;
   /** 自定义 systemPrompt 追加（护栏永远由 compose 强制前置，绝不存完整拼接结果）。 */
   private customSystemPromptAppend: string;
+  /** 工具提示词护栏放行模式（缺省 `'none'`，仅在对话启用工具提示词时切换为 `'always'` / `'on_demand'`）。 */
+  private toolGuardrailMode: NarrativeToolGuardrailMode = 'none';
   private readonly logger: AcpLogger;
   private readonly transport: AcpTransport;
 
@@ -496,9 +514,20 @@ export class AcpSessionManager {
     return this.customSystemPromptAppend;
   }
 
-  /** 只读返回内置 3 行禁工具护栏（供前端 Raw 页签「查看内置保护规则」展示）。 */
+  /** 更新工具提示词护栏放行模式（`none` / `always` / `on_demand`）。 */
+  setToolGuardrailMode(mode: NarrativeToolGuardrailMode): void {
+    this.toolGuardrailMode =
+      mode === 'always' || mode === 'on_demand' ? mode : 'none';
+  }
+
+  /** 当前工具提示词护栏放行模式。 */
+  getToolGuardrailMode(): NarrativeToolGuardrailMode {
+    return this.toolGuardrailMode;
+  }
+
+  /** 只读返回内置护栏（默认仍返回 3 行基础禁工具护栏）。 */
   getBuiltinSystemPromptAppend(): string {
-    return DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND;
+    return resolveNarrativeSystemPromptGuardrail(this.toolGuardrailMode);
   }
 
   /** 当前实际下发给 `session/new` 的完整 append（内置护栏 + 自定义）。 */
@@ -508,7 +537,10 @@ export class AcpSessionManager {
 
   /** 内部统一出口：绝不允许任何调用点绕过护栏拼接。 */
   private buildSystemPromptAppend(): string {
-    return composeNarrativeSystemPromptAppend(this.customSystemPromptAppend);
+    return composeNarrativeSystemPromptAppend(
+      this.customSystemPromptAppend,
+      this.toolGuardrailMode,
+    );
   }
 
   /* ---------------- 模型 ---------------- */

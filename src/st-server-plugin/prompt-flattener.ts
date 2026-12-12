@@ -369,6 +369,81 @@ export function isTailUserCoveredBySystemBlocks(
 }
 
 /**
+ * 判断本轮原生 `userInput` 是否已被当轮实际下发的 `contextText`（`diff.systemMessage`）中
+ * 明确的「最新人类消息容器」完整承载。
+ *
+ * 典型场景：图灵预设等配合记忆召回插件时，会在 `system` 块（无论位于 `prefix` 还是
+ * `tail`）里用 `<latest_human_message>` / `<latest_user_message>` / `<user_input>`
+ * 容器完整嵌入改写后的本轮用户消息（含 `<本轮用户输入>` + `<recall>` + `<supplement>`）。
+ *
+ * 安全边界：
+ * 1. 仅在 `contextText` 中匹配上述显式配对容器（大小写不敏感、容忍属性与多行、兼容
+ *    `escapeTavernTags` 的全角尖括号转义）；普通世界书 / 规则文本一律返回 `false`；
+ * 2. 当归一化后的 `userInput` 长度 `>= 60` 且被容器完整包含时返回 `true`；
+ * 3. 当长度 `< 60`（短句输入，如「继续」「好的」）时，仅当容器正文去空白后与输入严格相等，
+ *    或容器为 `latest_human_message` / `latest_user_message` 且内部含 `<本轮用户输入>` /
+ *    `<recall>` / `<supplement>` 之一并完整包含输入时才返回 `true`，防示例词条误伤；
+ * 4. 增量轮若因哈希去重未下发该容器，`contextText` 中搜不到容器 → 必然返回 `false`，
+ *    保证绝不丢失用户输入。
+ */
+export function isUserInputCoveredInContext(
+  contextText: string,
+  userInput: string,
+): boolean {
+  const rawContext = typeof contextText === 'string' ? contextText : '';
+  const rawUser = typeof userInput === 'string' ? userInput : '';
+  const normalizedUser = normalizeForCompare(rawUser);
+  if (!rawContext.trim() || !normalizedUser) return false;
+
+  const normalizedEscapedUser = normalizeForCompare(escapeTavernTags(rawUser));
+  const needles =
+    normalizedEscapedUser && normalizedEscapedUser !== normalizedUser
+      ? [normalizedUser, normalizedEscapedUser]
+      : [normalizedUser];
+
+  const structuredRecallTagPattern =
+    /[<＜]\s*(?:本轮用户输入|recall|supplement)(?:\s+[^<>＜＞]*)?\s*[>＞]/i;
+
+  for (const tag of LATEST_USER_CONTAINER_TAGS) {
+    const containerPattern = new RegExp(
+      `[<＜]\\s*${tag}(?:\\s+[^<>＜＞]*)?\\s*[>＞]([\\s\\S]*?)[<＜]\\s*\\/\\s*${tag}\\s*[>＞]`,
+      'gi',
+    );
+    for (const match of rawContext.matchAll(containerPattern)) {
+      const innerRaw = match[1] ?? '';
+      const normalizedInner = normalizeForCompare(innerRaw);
+      if (!normalizedInner) continue;
+      const unescapedNormalizedInner = normalizedInner
+        .replace(/＜/g, '<')
+        .replace(/＞/g, '>');
+
+      const matchedNeedle = needles.find(
+        (needle) =>
+          normalizedInner.includes(needle) || unescapedNormalizedInner.includes(needle),
+      );
+      if (!matchedNeedle) continue;
+
+      if (matchedNeedle.length >= MIN_DIRECT_EMBED_LENGTH) {
+        return true;
+      }
+      if (
+        normalizedInner === matchedNeedle ||
+        unescapedNormalizedInner === matchedNeedle
+      ) {
+        return true;
+      }
+      if (
+        (tag === 'latest_human_message' || tag === 'latest_user_message') &&
+        structuredRecallTagPattern.test(innerRaw)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * 转义会破坏 XML 分区闭合的标签字面量。
  *
  * 只替换尖括号，不改变自然语言内容；覆盖全部分区标签（含 Phase 2 新增的

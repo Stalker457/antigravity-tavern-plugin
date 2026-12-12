@@ -62,11 +62,18 @@ import {
   TAIL_INTERVAL_MIN,
   applyRawEdits,
   compileHeadItems,
+  compileToolPromptCatalog,
   createEmptyPromptLayersConfig,
   detectRawUnrecognized,
   discardRawPassthrough,
   formatTailAnchorLine,
   getEffectiveCompiled,
+  getEnabledToolPrompts,
+  measureToolPromptText,
+  normalizeToolPromptItems,
+  resolveToolPromptMode,
+  resolveToolPromptReadPolicy,
+  sanitizeToolPromptId,
   utf8ByteLength,
   validatePromptLayersConfig,
 } from '../shared/prompt-layers.js';
@@ -81,7 +88,16 @@ import type {
   TailPromptRef,
   TailRefSource,
   TailTriggerMode,
+  ToolPromptExposureMode,
+  ToolPromptReadPolicy,
+  ToolPromptItem,
+  ToolPromptSourceKind,
 } from '../shared/prompt-layers.js';
+import {
+  parsePresetJsonEntries,
+  readActivePresetEntries,
+  type PresetCandidateEntry,
+} from './preset-reader.js';
 import { ACP_MODE_NOTICE_TEXT, ENGINE_MODE_CONFIRM_NOTICE_TEXT } from './ui-lock.js';
 import { beginCopyText } from './clipboard.js';
 
@@ -112,6 +128,12 @@ export const CONSOLE_CLOSE_BUTTON_TOOLTIP = '关闭「用量与控制台」';
 
 /** 5 个 Tab 的标识（第 5 个「提示词编排」排在控制中心与诊断日志之间）。 */
 export type ConsoleTab = 'usage' | 'details' | 'control' | 'prompts' | 'logs';
+
+/** 持久化上次激活 Tab 的 localStorage 键名。 */
+export const CONSOLE_LAST_TAB_STORAGE_KEY = 'agy:console-last-tab';
+
+/** 首次无记忆时「控制台」开关默认落点的 Tab。 */
+const DEFAULT_CONSOLE_TAB: ConsoleTab = 'control';
 
 /** Tab 文案表（顺序即导航栏渲染顺序）。 */
 export const CONSOLE_TAB_LABELS = {
@@ -471,9 +493,20 @@ export const CONSOLE_PROMPTS_SECTION_BADGES: Readonly<
   tail: '回复前敲黑板',
 });
 
-/** 三区说明文案（通俗玩家大白话、讲清用途 / 生效时机 / 缓存影响）。 */
+/** 提示词编排「ⓘ」说明气泡支持的分区键（含第 4 区按需工具提示词）。 */
+export type PromptInfoKey = PromptLayerSection | 'toolPrompts';
+
+/** 所有带「ⓘ」说明按钮的分区键列表。 */
+const PROMPT_INFO_KEYS: readonly PromptInfoKey[] = Object.freeze([
+  'agents',
+  'systemPrompt',
+  'tail',
+  'toolPrompts',
+]);
+
+/** 四区说明文案（通俗玩家大白话、讲清用途 / 生效时机 / 缓存影响）。 */
 export const CONSOLE_PROMPTS_INFO_DOCS: Readonly<
-  Record<PromptLayerSection, readonly string[]>
+  Record<PromptInfoKey, readonly string[]>
 > = Object.freeze({
   agents: Object.freeze([
     '放最看重的核心铁律和绝对禁忌（如人称、雷点、别提没选的选项），每轮都在最前面生效，上限约 24 KB，留空不生效。',
@@ -486,6 +519,14 @@ export const CONSOLE_PROMPTS_INFO_DOCS: Readonly<
   tail: Object.freeze([
     '在 AI 动笔回复前的最后一刻再提醒一次，用来防走神、拉回节奏或纠正格式；点头部规则的「↗ 引用」可一键挂到这里。',
     '因为挂在对话最末尾，随时修改或开关都不会破坏前面长历史的缓存，最适合对话中途临时加规则或纠偏；建议设成「隔几轮」或需要时点「⚡ 下轮触发」。',
+  ]),
+  toolPrompts: Object.freeze([
+    '主打静态大段规则、文风、设定与排版规范，平时不占上下文。默认「强制读取」（会话首次未读时先调 read_file 读完全文，已读不重读）；切为「按需读取」则仅在剧情相关时读取。',
+    '三档递进模式（两项开关，遵从度与代价逐级递增）：',
+    '1. 两项全关（默认 · 标准 .md）：AGENTS.md 目录引导读取独立 .md；单对话隔离、即改即生效，代价最低。',
+    '2. 开启「SKILL.md 格式封装」：落盘为带标准 YAML 头的 SKILL.md，读后遵从度更高；仍支持单对话隔离与宏展开，零串台。',
+    '3. 开启「注册为原生 Skill」：写入 .agents/skills/ 由宿主原生发现，触发率与遵从度最高，仅在 AGENTS.md 占固定极少授权字节（不列目录）；代价为全工作区共享，改动需换新会话生效。',
+    '注意：请勿将每轮高频变动的实时状态变量放进大条目，以免反复重读增加上下文负担；已从预设导入的条目请在酒馆原预设中自行关闭对应开关。',
   ]),
 });
 
@@ -764,6 +805,22 @@ export const CONSOLE_PROMPTS_ACTIONS = Object.freeze({
   passthroughJump: 'prompt-layer-passthrough-jump',
   passthroughConfirm: 'prompt-layer-passthrough-confirm',
   retry: 'prompt-layer-retry',
+  toolReadPreset: 'prompt-layer-tool-read-preset',
+  toolImportJson: 'prompt-layer-tool-import-json',
+  toolAddCustom: 'prompt-layer-tool-add-custom',
+  toolInfo: 'prompt-layer-tool-info',
+  toolModeSkillFormat: 'prompt-layer-tool-mode-skill-format',
+  toolModeNativeSkill: 'prompt-layer-tool-mode-native-skill',
+  toolReadPolicy: 'prompt-layer-tool-read-policy',
+  toolToggle: 'prompt-layer-tool-toggle',
+  toolEdit: 'prompt-layer-tool-edit',
+  toolRemove: 'prompt-layer-tool-delete',
+  toolDialogSave: 'prompt-layer-tool-dialog-save',
+  toolDialogCancel: 'prompt-layer-tool-dialog-cancel',
+  toolImportSelectAll: 'prompt-layer-tool-import-select-all',
+  toolImportInvert: 'prompt-layer-tool-import-invert',
+  toolImportConfirm: 'prompt-layer-tool-import-confirm',
+  toolImportCancel: 'prompt-layer-tool-import-cancel',
 });
 
 /* ------------------------------------------------------------------ *
@@ -1924,12 +1981,20 @@ function detach(
   }
 }
 
+/** localStorage 兼容形状（仅用到读取与写入两个方法）。 */
+export interface ConsoleModalStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
 /** createConsoleModal 的可注入依赖。 */
 export interface ConsoleModalOptions extends ConsoleModalStatePatch {
   client?: ConsoleModalClient;
   document?: Document;
   /** 可注入窗口（读取视口尺寸用，缺省读全局 window）。 */
   win?: Window;
+  /** 可选持久层（缺省安全读取 globalThis.localStorage；传 null 可强制纯内存模式）。 */
+  storage?: ConsoleModalStorageLike | null;
   /** 轻提示（缺省静默）。 */
   toast?: (message: string) => void;
   /** 可注入时钟（单测用）。 */
@@ -1938,6 +2003,10 @@ export interface ConsoleModalOptions extends ConsoleModalStatePatch {
   onSwitchMode?: (mode: 'acp' | 'safe') => void | Promise<void>;
   /** 「清空本地统计」确认后的回调（缺省走 client.clearAcpUsage）。 */
   onClearUsage?: () => Promise<{ ok: boolean }> | { ok: boolean } | void;
+  /** 提示词编排载荷加载或保存成功后回调（用于刷新临发包宏同步缓存）。 */
+  onPromptLayersUpdated?: (payload: AcpPromptLayersApiPayload) => void;
+  /** 可选注入酒馆上下文读取函数（单测用，缺省只读访问 globalThis.SillyTavern?.getContext?.()）。 */
+  getActivePresetContext?: () => unknown;
   /** 「重启服务」确认后的回调（缺省走 client.restartService）。 */
   onRestartService?: () =>
     | Promise<RestartServiceResponse>
@@ -1997,7 +2066,7 @@ export interface ConsoleModalOptions extends ConsoleModalStatePatch {
 export interface ConsoleModalHandle {
   /** 弹窗遮罩层根节点（恒存在，挂载由调用方负责）。 */
   root: HTMLElement;
-  /** 打开弹窗（可指定初始 Tab；收边态下会先自动展开）。 */
+  /** 打开弹窗（指定 Tab 时直达该 Tab；省略时恢复上次记忆 Tab，首次默认控制中心；收边态下会先自动展开）。 */
   open(initialTab?: ConsoleTab): void;
   /** 关闭弹窗（同时隐藏边缘收起标签）。 */
   close(): void;
@@ -2007,7 +2076,7 @@ export interface ConsoleModalHandle {
   undock(): void;
   /** 是否处于边缘收起态。 */
   isDocked(): boolean;
-  /** 打开 / 关闭切换（可指定初始 Tab）。 */
+  /** 打开 / 关闭切换（已展开时直接关闭；否则按指定或上次记忆 Tab 打开，首次默认控制中心）。 */
   toggle(initialTab?: ConsoleTab): void;
   /** 弹窗是否打开。 */
   isOpen(): boolean;
@@ -2035,10 +2104,44 @@ export interface ConsoleModalHandle {
   dispose(): void;
 }
 
-function normalizeTab(value: unknown): ConsoleTab {
-  return value === 'details' || value === 'control' || value === 'prompts' || value === 'logs'
+function parseValidConsoleTab(value: unknown): ConsoleTab | null {
+  return value === 'usage' ||
+    value === 'details' ||
+    value === 'control' ||
+    value === 'prompts' ||
+    value === 'logs'
     ? value
-    : 'usage';
+    : null;
+}
+
+function normalizeTab(value: unknown): ConsoleTab {
+  return parseValidConsoleTab(value) ?? 'usage';
+}
+
+function resolveConsoleTabStorage(
+  explicit?: ConsoleModalStorageLike | null,
+): ConsoleModalStorageLike | null {
+  if (explicit === null) return null;
+  if (
+    explicit &&
+    typeof explicit.getItem === 'function' &&
+    typeof explicit.setItem === 'function'
+  ) {
+    return explicit;
+  }
+  try {
+    const candidate = (globalThis as { localStorage?: ConsoleModalStorageLike }).localStorage;
+    if (
+      candidate &&
+      typeof candidate.getItem === 'function' &&
+      typeof candidate.setItem === 'function'
+    ) {
+      return candidate;
+    }
+  } catch {
+    // 隐私模式 / 受限 iframe / Node 单测下访问 localStorage 可能抛错，安全退化为纯内存。
+  }
+  return null;
 }
 
 function normalizePeriod(value: unknown): AcpUsagePeriod {
@@ -2157,9 +2260,33 @@ export function createConsoleModal(
   };
 
   /* ---------------- 本地状态 ---------------- */
+  const readRememberedTabFromStorage = (): ConsoleTab | null => {
+    const store = resolveConsoleTabStorage(options.storage);
+    if (!store) return null;
+    try {
+      return parseValidConsoleTab(store.getItem(CONSOLE_LAST_TAB_STORAGE_KEY));
+    } catch {
+      return null;
+    }
+  };
+  const writeRememberedTabToStorage = (tab: ConsoleTab): void => {
+    const store = resolveConsoleTabStorage(options.storage);
+    if (!store) return;
+    try {
+      store.setItem(CONSOLE_LAST_TAB_STORAGE_KEY, tab);
+    } catch {
+      // 配额耗尽 / 隐私模式 / 受限 iframe 静默退化为内存记忆。
+    }
+  };
+
   let disposed = false;
   let opened = false;
-  let activeTab: ConsoleTab = 'usage';
+  let rememberedTab: ConsoleTab | null = readRememberedTabFromStorage();
+  let activeTab: ConsoleTab = rememberedTab ?? 'usage';
+  const rememberTab = (tab: ConsoleTab): void => {
+    rememberedTab = tab;
+    writeRememberedTabToStorage(tab);
+  };
   let period: AcpUsagePeriod = 'today';
   let dashboard: AcpUsageDashboardResponse | null = null;
   let detailsPeriod: AcpUsagePeriod = 'today';
@@ -2370,8 +2497,32 @@ export function createConsoleModal(
     section: PromptLayerSection;
     apply: () => void;
   } | null = null;
+  /** 当前作用域工具提示词落盘目录路径（后端下发，供精确估算 AGENTS.md 目录字节）。 */
+  let promptLibraryScopeDir = '';
+  /** 工具提示词新增 / 编辑弹窗状态（null = 关闭）。 */
+  let promptToolDialog: {
+    mode: 'add' | 'edit';
+    itemId: string;
+    name: string;
+    description: string;
+    content: string;
+    enabled: boolean;
+    error: string;
+  } | null = null;
+  /** 预设勾选导入弹窗状态（null = 关闭）。 */
+  let promptToolImportDialog: {
+    sourceKind: 'active_preset' | 'preset_json';
+    presetName: string;
+    entries: PresetCandidateEntry[];
+    selectedIds: Set<string>;
+    searchQuery: string;
+    error: string;
+  } | null = null;
+  /** 工具提示词删除 5 秒原地二次确认状态（零 window.confirm）。 */
+  let promptToolDeleteArmedId = '';
+  let promptToolDeleteTimer: ReturnType<typeof setTimeout> | null = null;
   /** 「ⓘ」气泡的当前分区、固定态与两个悬停定时器。 */
-  let promptInfoKey: PromptLayerSection | null = null;
+  let promptInfoKey: PromptInfoKey | null = null;
   let promptInfoPinned = false;
   let promptInfoOpenTimer: ReturnType<typeof setTimeout> | null = null;
   let promptInfoCloseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2381,7 +2532,7 @@ export function createConsoleModal(
   let promptRawNoticeNode: HTMLElement | null = null;
   let promptRawByteNodes: Partial<Record<PromptLayerSection, HTMLElement>> = {};
   let promptRawUnrecNodes: Partial<Record<PromptLayerSection, HTMLElement>> = {};
-  let promptInfoAnchorNodes: Partial<Record<PromptLayerSection, HTMLElement>> = {};
+  let promptInfoAnchorNodes: Partial<Record<PromptInfoKey, HTMLElement>> = {};
   let promptDialogCountNode: HTMLElement | null = null;
   let promptDialogErrorNode: HTMLElement | null = null;
   /** 新建条目的自增序号（只在内存里保证 id 稳定唯一）。 */
@@ -3548,6 +3699,7 @@ export function createConsoleModal(
       render();
     } else {
       activeTab = 'control';
+      rememberTab('control');
       render({ resetScroll: true });
     }
     focusAuthCard();
@@ -6210,11 +6362,21 @@ export function createConsoleModal(
         : null,
       tail: source.rawPassthrough.tail ? { ...source.rawPassthrough.tail } : null,
     },
+    toolPrompts: normalizeToolPromptItems(source.toolPrompts),
+    ...(resolveToolPromptMode(source.toolPromptMode) !== 'standard'
+      ? { toolPromptMode: resolveToolPromptMode(source.toolPromptMode) }
+      : {}),
+    ...(resolveToolPromptReadPolicy(source.toolPromptReadPolicy) !== 'always'
+      ? { toolPromptReadPolicy: resolveToolPromptReadPolicy(source.toolPromptReadPolicy) }
+      : {}),
   });
 
-  /** 用「实际生效」的三区文本复位 Raw 快照（保存 / 加载 / 放弃改动共用）。 */
+  /** 用「实际生效」的三区文本复位 Raw 快照（排除自动追加的工具目录，防止 Raw 编辑器吞并重复目录）。 */
   const resetPromptRawDrafts = (): void => {
-    const compiled = getEffectiveCompiled(promptConfigOrEmpty());
+    const compiled = getEffectiveCompiled({
+      ...promptConfigOrEmpty(),
+      toolPrompts: [],
+    });
     promptRawBase = {
       agents: compiled.agents,
       systemPrompt: compiled.systemPrompt,
@@ -6488,6 +6650,8 @@ export function createConsoleModal(
   const applyPromptPayload = (payload: AcpPromptLayersApiPayload | null): void => {
     const safe = payload ?? normalizeAcpPromptLayersPayload(null);
     promptConfig = safe.config;
+    promptLibraryScopeDir =
+      typeof safe.promptLibraryScopeDir === 'string' ? safe.promptLibraryScopeDir.trim() : '';
     promptGuardrailText = String(safe.guardrailText ?? '').trim();
     promptTailPending = safe.pendingManualTrigger === true;
     // 服务端回执是唯一真相源：明确下发的两个布尔字段逐值采纳。
@@ -6521,6 +6685,11 @@ export function createConsoleModal(
     promptRawNotice = null;
     resetPromptRawDrafts();
     syncPromptRawLiveNodes();
+    try {
+      options.onPromptLayersUpdated?.(safe);
+    } catch {
+      // 回调异常绝不影响界面渲染。
+    }
   };
 
   /** 按需读取一次提示词编排（首次切到该页签 / 切聊重载 / 人类点「重试」时调用）。 */
@@ -6637,7 +6806,15 @@ export function createConsoleModal(
       if (disposed) return false;
       const applied = normalizeAcpPromptLayersPayload(payload);
       promptConfig = applied.config;
+      if (typeof applied.promptLibraryScopeDir === 'string' && applied.promptLibraryScopeDir.trim()) {
+        promptLibraryScopeDir = applied.promptLibraryScopeDir.trim();
+      }
       promptTailPending = applied.pendingManualTrigger === true;
+      try {
+        options.onPromptLayersUpdated?.(applied);
+      } catch {
+        // 回调异常绝不影响保存流程。
+      }
       // 作用域相关字段同步（绝不改变人类当前的下拉选择）。
       // 注意：回执缺字段时保留此前已知的会话事实，绝不把「老服务端没说」误判成「没有会话」。
       if (hasPromptPayloadField(payload, 'hasActiveSession')) {
@@ -7317,7 +7494,10 @@ export function createConsoleModal(
     const currentCfg = promptConfigOrEmpty();
     const beforeSystemPrompt = getEffectiveCompiled(currentCfg).systemPrompt;
     const next = applyRawEdits(currentCfg, rawInputs);
-    const validation = validatePromptLayersConfig(next);
+    const validation = validatePromptLayersConfig(
+      next,
+      promptLibraryScopeDir ? { scopeDir: promptLibraryScopeDir } : undefined,
+    );
     if (!validation.ok) {
       setPromptRawNotice(
         'error',
@@ -7501,7 +7681,7 @@ export function createConsoleModal(
   };
 
   const syncPromptInfoButtons = (): void => {
-    for (const section of PROMPT_SECTIONS) {
+    for (const section of PROMPT_INFO_KEYS) {
       const node = promptInfoAnchorNodes[section];
       if (!node) continue;
       node.classList.toggle(
@@ -7547,7 +7727,7 @@ export function createConsoleModal(
   };
 
   const openPromptInfo = (
-    section: PromptLayerSection,
+    section: PromptInfoKey,
     anchor: HTMLElement | null,
     pinned: boolean,
   ): void => {
@@ -7555,10 +7735,24 @@ export function createConsoleModal(
     if (!lines || lines.length === 0) return;
     promptInfoKey = section;
     promptInfoPinned = pinned === true;
+    promptInfoPopover.classList.toggle('is-wide', section === 'toolPrompts');
     promptInfoBody.replaceChildren(
-      ...lines.map((line) =>
-        createNode(doc, 'div', 'agy-console-prompt-popover-line', line),
-      ),
+      ...lines.map((line) => {
+        let extraClass = '';
+        if (/^[1-3]\.\s/.test(line)) {
+          extraClass = ' is-bullet';
+        } else if (line.endsWith('：')) {
+          extraClass = ' is-heading';
+        } else if (line.startsWith('注意：')) {
+          extraClass = ' is-note';
+        }
+        return createNode(
+          doc,
+          'div',
+          'agy-console-prompt-popover-line' + extraClass,
+          line,
+        );
+      }),
     );
     promptInfoPopover.classList.remove('agy-hidden');
     positionPromptInfo(anchor);
@@ -7574,7 +7768,7 @@ export function createConsoleModal(
   };
 
   const onPromptInfoEnter = (
-    section: PromptLayerSection,
+    section: PromptInfoKey,
     anchor: HTMLElement | null,
   ): void => {
     clearPromptInfoTimers();
@@ -7601,7 +7795,7 @@ export function createConsoleModal(
   };
 
   const onPromptInfoClick = (
-    section: PromptLayerSection,
+    section: PromptInfoKey,
     anchor: HTMLElement | null,
   ): void => {
     clearPromptInfoTimers();
@@ -7647,7 +7841,8 @@ export function createConsoleModal(
     let guard = 0;
     while (node && guard < 12) {
       if (
-        node.getAttribute?.('data-agy-action') === CONSOLE_PROMPTS_ACTIONS.info
+        node.getAttribute?.('data-agy-action') === CONSOLE_PROMPTS_ACTIONS.info ||
+        node.getAttribute?.('data-agy-action') === CONSOLE_PROMPTS_ACTIONS.toolInfo
       ) {
         return;
       }
@@ -7658,13 +7853,21 @@ export function createConsoleModal(
   };
   attach(doc as unknown as EventTargetLike, 'click', onPromptDocumentClick);
 
-  const renderPromptInfoButton = (section: PromptLayerSection): HTMLElement => {
+  const promptInfoLabel = (section: PromptInfoKey): string =>
+    section === 'toolPrompts' ? '按需工具提示词（read_file）' : promptSectionName(section);
+
+  const renderPromptInfoButton = (section: PromptInfoKey): HTMLElement => {
     const button = createButton(doc, 'agy-console-info-btn', '');
-    button.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.info);
+    button.setAttribute(
+      'data-agy-action',
+      section === 'toolPrompts'
+        ? CONSOLE_PROMPTS_ACTIONS.toolInfo
+        : CONSOLE_PROMPTS_ACTIONS.info,
+    );
     button.setAttribute('data-info-key', section);
     button.setAttribute(
       'aria-label',
-      promptSectionName(section) + ' 说明',
+      promptInfoLabel(section) + ' 说明',
     );
     setMarkup(button, CONSOLE_PROMPTS_INFO_ICON_SVG);
     button.classList.toggle(
@@ -8003,14 +8206,586 @@ export function createConsoleModal(
     return card;
   };
 
+  const clearPromptToolDeleteArm = (): void => {
+    promptToolDeleteArmedId = '';
+    if (promptToolDeleteTimer !== null) {
+      clearTimeout(promptToolDeleteTimer);
+      promptToolDeleteTimer = null;
+    }
+  };
+
+  const promptToolItems = (): ToolPromptItem[] =>
+    normalizeToolPromptItems(promptConfigOrEmpty().toolPrompts);
+
+  const promptToolMode = (): ToolPromptExposureMode =>
+    resolveToolPromptMode(promptConfigOrEmpty().toolPromptMode);
+
+  const promptToolReadPolicy = (): ToolPromptReadPolicy =>
+    resolveToolPromptReadPolicy(promptConfigOrEmpty().toolPromptReadPolicy);
+
+  const updatePromptToolReadPolicy = (nextPolicy: ToolPromptReadPolicy): void => {
+    if (disposed || isPromptFollowingGlobal() || promptSaving) return;
+    const prevPolicy = promptToolReadPolicy();
+    if (prevPolicy === nextPolicy) return;
+    const next = clonePromptConfig(promptConfigOrEmpty());
+    if (nextPolicy === 'always') {
+      delete next.toolPromptReadPolicy;
+    } else {
+      next.toolPromptReadPolicy = nextPolicy;
+    }
+    const check = validatePromptLayersConfig(
+      next,
+      promptLibraryScopeDir ? { scopeDir: promptLibraryScopeDir } : undefined,
+    );
+    if (!check.ok) {
+      toast(check.message);
+      promptNotice = { tone: 'error', text: check.message };
+      render();
+      return;
+    }
+    const successMsg =
+      nextPolicy === 'always'
+        ? '已切换为强制读取（会话首次必读，已读不重读）'
+        : '已切换为按需读取';
+    void persistPromptConfig(next, successMsg);
+  };
+
+  const updatePromptToolMode = (nextMode: ToolPromptExposureMode): void => {
+    if (disposed || isPromptFollowingGlobal() || promptSaving) return;
+    const prevMode = promptToolMode();
+    if (prevMode === nextMode) return;
+    const next = clonePromptConfig(promptConfigOrEmpty());
+    if (nextMode === 'standard') {
+      delete next.toolPromptMode;
+    } else {
+      next.toolPromptMode = nextMode;
+    }
+    const check = validatePromptLayersConfig(
+      next,
+      promptLibraryScopeDir ? { scopeDir: promptLibraryScopeDir } : undefined,
+    );
+    if (!check.ok) {
+      toast(check.message);
+      promptNotice = { tone: 'error', text: check.message };
+      render();
+      return;
+    }
+    let successMsg: string;
+    if (nextMode === 'native_skill') {
+      successMsg = '已切换为原生 Skill 模式，已有进行中会话请点「换新会话」生效';
+    } else if (nextMode === 'skill_format') {
+      successMsg =
+        prevMode === 'native_skill'
+          ? '已切换为 SKILL.md 格式封装模式，已有进行中会话请点「换新会话」生效'
+          : '已切换为 SKILL.md 格式封装模式';
+    } else {
+      successMsg =
+        prevMode === 'native_skill'
+          ? '已切换为标准 .md 模式，已有进行中会话请点「换新会话」生效'
+          : '已切换为标准 .md 模式';
+    }
+    void persistPromptConfig(next, successMsg);
+  };
+
+  const togglePromptToolSkillFormat = (): void => {
+    const current = promptToolMode();
+    // 开关 1：A → B；B/C 关闭时统一回退到 A（原生 Skill 依赖 SKILL.md 格式）。
+    updatePromptToolMode(current === 'standard' ? 'skill_format' : 'standard');
+  };
+
+  const togglePromptToolNativeSkill = (): void => {
+    const current = promptToolMode();
+    // 开关 2：A/B 开启 → C；C 关闭 → 回退到 B。
+    updatePromptToolMode(current === 'native_skill' ? 'skill_format' : 'native_skill');
+  };
+
+  const openPromptToolDialog = (mode: 'add' | 'edit', itemId = ''): void => {
+    if (disposed || isPromptFollowingGlobal()) return;
+    closePromptInfo();
+    const existing =
+      mode === 'edit' ? promptToolItems().find((entry) => entry.id === itemId) ?? null : null;
+    if (mode === 'edit' && !existing) return;
+    promptToolImportDialog = null;
+    promptToolDialog = {
+      mode,
+      itemId: existing ? existing.id : '',
+      name: existing ? existing.name : '',
+      description: existing ? existing.description : '',
+      content: existing ? existing.content : '',
+      enabled: existing ? existing.enabled : true,
+      error: '',
+    };
+    render();
+  };
+
+  const savePromptToolDialog = (): void => {
+    const dialog = promptToolDialog;
+    if (!dialog || disposed || promptSaving) return;
+    const name = dialog.name.trim();
+    const description = dialog.description.trim();
+    const content = dialog.content;
+    if (!name && !content.trim()) {
+      dialog.error = '请填写标题或提示词正文。';
+      render();
+      return;
+    }
+    if (!content.trim()) {
+      dialog.error = '提示词正文不能为空。';
+      render();
+      return;
+    }
+    const next = clonePromptConfig(promptConfigOrEmpty());
+    const list = normalizeToolPromptItems(next.toolPrompts);
+    if (dialog.mode === 'edit' && dialog.itemId) {
+      const idx = list.findIndex((entry) => entry.id === dialog.itemId);
+      if (idx >= 0) {
+        const prev = list[idx]!;
+        list[idx] = {
+          ...prev,
+          name: name || prev.id,
+          description,
+          content,
+          enabled: dialog.enabled,
+        };
+      }
+    } else {
+      const used = new Set(list.map((entry) => entry.id));
+      const newId = sanitizeToolPromptId(name || 'custom', list.length, used);
+      list.push({
+        id: newId,
+        name: name || newId,
+        description,
+        content,
+        enabled: dialog.enabled,
+        source: { kind: 'custom' },
+      });
+    }
+    next.toolPrompts = list;
+    const check = validatePromptLayersConfig(
+      next,
+      promptLibraryScopeDir ? { scopeDir: promptLibraryScopeDir } : undefined,
+    );
+    if (!check.ok) {
+      dialog.error = check.message;
+      render();
+      return;
+    }
+    promptToolDialog = null;
+    void persistPromptConfig(next, dialog.mode === 'edit' ? '已更新工具提示词' : '已添加工具提示词');
+  };
+
+  const togglePromptToolItem = (itemId: string): void => {
+    if (disposed || isPromptFollowingGlobal() || promptSaving) return;
+    const next = clonePromptConfig(promptConfigOrEmpty());
+    const list = normalizeToolPromptItems(next.toolPrompts);
+    const target = list.find((entry) => entry.id === itemId);
+    if (!target) return;
+    target.enabled = !target.enabled;
+    next.toolPrompts = list;
+    const check = validatePromptLayersConfig(
+      next,
+      promptLibraryScopeDir ? { scopeDir: promptLibraryScopeDir } : undefined,
+    );
+    if (!check.ok) {
+      toast(check.message);
+      promptNotice = { tone: 'error', text: check.message };
+      render();
+      return;
+    }
+    void persistPromptConfig(next, target.enabled ? '已启用工具提示词' : '已关闭工具提示词');
+  };
+
+  const removePromptToolItem = (itemId: string): void => {
+    if (disposed || isPromptFollowingGlobal() || promptSaving) return;
+    if (promptToolDeleteArmedId !== itemId) {
+      clearPromptToolDeleteArm();
+      promptToolDeleteArmedId = itemId;
+      promptToolDeleteTimer = setTimeout(() => {
+        if (disposed) return;
+        promptToolDeleteArmedId = '';
+        promptToolDeleteTimer = null;
+        if (opened && activeTab === 'prompts') render();
+      }, 5000);
+      render();
+      return;
+    }
+    clearPromptToolDeleteArm();
+    const next = clonePromptConfig(promptConfigOrEmpty());
+    next.toolPrompts = normalizeToolPromptItems(next.toolPrompts).filter(
+      (entry) => entry.id !== itemId,
+    );
+    void persistPromptConfig(next, '已删除工具提示词');
+  };
+
+  const openPromptToolImport = (
+    sourceKind: 'active_preset' | 'preset_json',
+    presetName: string,
+    entries: PresetCandidateEntry[],
+  ): void => {
+    if (disposed || isPromptFollowingGlobal()) return;
+    closePromptInfo();
+    promptToolDialog = null;
+    promptToolImportDialog = {
+      sourceKind,
+      presetName,
+      entries,
+      selectedIds: new Set<string>(),
+      searchQuery: '',
+      error: '',
+    };
+    render();
+  };
+
+  const handleReadActivePresetClick = (): void => {
+    if (disposed || isPromptFollowingGlobal()) return;
+    const ctx =
+      typeof options.getActivePresetContext === 'function'
+        ? options.getActivePresetContext()
+        : (globalThis as unknown as { SillyTavern?: { getContext?: () => unknown } })
+            ?.SillyTavern?.getContext?.();
+    const result = readActivePresetEntries(ctx);
+    if (!result.ok) {
+      toast(result.error);
+      promptNotice = { tone: 'error', text: result.error };
+      render();
+      return;
+    }
+    openPromptToolImport('active_preset', result.presetName, result.entries);
+  };
+
+  const handleImportPresetJsonText = (jsonText: string, fileName = ''): void => {
+    if (disposed || isPromptFollowingGlobal()) return;
+    const result = parsePresetJsonEntries(jsonText, fileName);
+    if (!result.ok) {
+      toast(result.error);
+      promptNotice = { tone: 'error', text: result.error };
+      render();
+      return;
+    }
+    openPromptToolImport('preset_json', result.presetName, result.entries);
+  };
+
+  const confirmPromptToolImport = (): void => {
+    const dialog = promptToolImportDialog;
+    if (!dialog || disposed || promptSaving) return;
+    const picked = dialog.entries.filter((entry) => dialog.selectedIds.has(entry.identifier));
+    if (picked.length === 0) {
+      dialog.error = '请至少勾选 1 条提示词后再导入。';
+      render();
+      return;
+    }
+    const next = clonePromptConfig(promptConfigOrEmpty());
+    const list = normalizeToolPromptItems(next.toolPrompts);
+    const usedIds = new Set(list.map((entry) => entry.id));
+    for (const candidate of picked) {
+      const id = sanitizeToolPromptId(candidate.identifier || candidate.name, list.length, usedIds);
+      list.push({
+        id,
+        name: candidate.name,
+        description: '',
+        content: candidate.content,
+        enabled: true,
+        source: {
+          kind: dialog.sourceKind,
+          presetName: dialog.presetName,
+          presetIdentifier: candidate.identifier,
+        },
+      });
+    }
+    next.toolPrompts = list;
+    const check = validatePromptLayersConfig(
+      next,
+      promptLibraryScopeDir ? { scopeDir: promptLibraryScopeDir } : undefined,
+    );
+    if (!check.ok) {
+      dialog.error = check.message;
+      render();
+      return;
+    }
+    promptToolImportDialog = null;
+    void persistPromptConfig(
+      next,
+      '已导入 ' + String(picked.length) + ' 条工具提示词，请在酒馆原预设中自行关闭对应开关',
+    );
+  };
+
+  const renderPromptToolDialogCard = (
+    dialog: NonNullable<typeof promptToolDialog>,
+  ): HTMLElement => {
+    const card = createNode(doc, 'div', 'agy-console-prompt-dialog agy-console-tool-dialog');
+    card.dataset.toolDialog = dialog.mode;
+    card.append(
+      createNode(
+        doc,
+        'div',
+        'agy-console-prompt-dialog-title',
+        dialog.mode === 'add' ? '添加按需工具提示词' : '编辑按需工具提示词',
+      ),
+      createNode(
+        doc,
+        'div',
+        'agy-console-prompt-dialog-section',
+        '按需工具提示词（read_file）',
+      ),
+    );
+
+    const nameInput = createNode(doc, 'input', 'agy-console-prompt-dialog-input');
+    nameInput.type = 'text';
+    nameInput.value = dialog.name;
+    nameInput.placeholder = '条目标题（必填，例如：文风与排版细则）';
+    nameInput.setAttribute('aria-label', '条目标题');
+    nameInput.dataset.toolField = 'name';
+    nameInput.addEventListener('input', () => {
+      if (!promptToolDialog) return;
+      promptToolDialog.name = String(nameInput.value ?? '');
+    });
+    card.append(nameInput);
+
+    const descInput = createNode(doc, 'input', 'agy-console-prompt-dialog-input');
+    descInput.type = 'text';
+    descInput.value = dialog.description;
+    descInput.placeholder = '触发说明（可选，告知模型何时读取本条目）';
+    descInput.setAttribute('aria-label', '触发说明');
+    descInput.dataset.toolField = 'description';
+    descInput.addEventListener('input', () => {
+      if (!promptToolDialog) return;
+      promptToolDialog.description = String(descInput.value ?? '');
+    });
+    card.append(descInput);
+
+    const contentInput = createNode(doc, 'textarea', 'agy-console-prompt-dialog-textarea');
+    contentInput.rows = 7;
+    contentInput.value = dialog.content;
+    contentInput.placeholder = '提示词正文（支持酒馆宏，保存时保留原始模板）';
+    contentInput.setAttribute('aria-label', '提示词正文');
+    contentInput.dataset.toolField = 'content';
+
+    const metricsNode = createNode(doc, 'div', 'agy-console-prompt-dialog-count');
+    const syncMetrics = (): void => {
+      const m = measureToolPromptText(dialog.content);
+      const base = formatPromptBytes(m.bytes) + ' · ' + String(m.lines) + ' 行';
+      metricsNode.textContent = m.exceedsWarning
+        ? base + '（超出 42 KB / 720 行预警，单次 read_file 可能截断，建议拆分）'
+        : base;
+      metricsNode.classList.toggle('is-over', m.exceedsWarning);
+    };
+    syncMetrics();
+    contentInput.addEventListener('input', () => {
+      if (!promptToolDialog) return;
+      promptToolDialog.content = String(contentInput.value ?? '');
+      syncMetrics();
+    });
+    card.append(contentInput, metricsNode);
+
+    const enabledLabel = createNode(doc, 'label', 'agy-console-tool-dialog-check');
+    const enabledCheck = createNode(doc, 'input', '');
+    enabledCheck.type = 'checkbox';
+    enabledCheck.checked = dialog.enabled;
+    enabledCheck.addEventListener('change', () => {
+      if (!promptToolDialog) return;
+      promptToolDialog.enabled = Boolean(enabledCheck.checked);
+    });
+    enabledLabel.append(enabledCheck, createNode(doc, 'span', '', '启用本条目（写入工作区并列入目录）'));
+    card.append(enabledLabel);
+
+    const errorNode = createNode(
+      doc,
+      'div',
+      'agy-console-prompt-dialog-error' + (dialog.error ? '' : ' agy-hidden'),
+      dialog.error,
+    );
+    card.append(errorNode);
+
+    const actions = createNode(doc, 'div', 'agy-console-prompt-dialog-actions');
+    const cancel = createButton(doc, 'agy-console-btn', CONSOLE_PROMPTS_DIALOG_CANCEL_TEXT);
+    cancel.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toolDialogCancel);
+    cancel.addEventListener('click', () => {
+      if (disposed) return;
+      promptToolDialog = null;
+      render();
+    });
+    const save = createButton(doc, 'agy-console-btn is-primary', CONSOLE_PROMPTS_DIALOG_SAVE_TEXT);
+    save.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toolDialogSave);
+    save.disabled = promptSaving;
+    save.addEventListener('click', () => {
+      if (disposed || promptSaving) return;
+      savePromptToolDialog();
+    });
+    actions.append(cancel, save);
+    card.append(actions);
+    return card;
+  };
+
+  const renderPromptToolImportCard = (
+    dialog: NonNullable<typeof promptToolImportDialog>,
+  ): HTMLElement => {
+    const card = createNode(doc, 'div', 'agy-console-prompt-dialog agy-console-tool-import-dialog');
+    card.dataset.toolImportSource = dialog.sourceKind;
+    card.append(
+      createNode(doc, 'div', 'agy-console-prompt-dialog-title', '勾选导入预设提示词'),
+      createNode(
+        doc,
+        'div',
+        'agy-console-prompt-dialog-section',
+        '来源预设：' + dialog.presetName + '（仅只读导入，绝不修改酒馆原预设）',
+      ),
+    );
+
+    const toolbar = createNode(doc, 'div', 'agy-console-tool-import-toolbar');
+    const searchInput = createNode(doc, 'input', 'agy-console-prompt-dialog-input agy-console-tool-import-search');
+    searchInput.type = 'text';
+    searchInput.value = dialog.searchQuery;
+    searchInput.placeholder = '搜索条目标题或正文关键词…';
+    searchInput.setAttribute('aria-label', '搜索预设条目');
+
+    const getFilteredEntries = (): PresetCandidateEntry[] => {
+      const q = dialog.searchQuery.trim().toLowerCase();
+      return q
+        ? dialog.entries.filter(
+            (entry) =>
+              entry.name.toLowerCase().includes(q) ||
+              entry.identifier.toLowerCase().includes(q) ||
+              entry.content.toLowerCase().includes(q),
+          )
+        : dialog.entries;
+    };
+
+    const list = createNode(doc, 'div', 'agy-console-tool-import-list');
+    const errorNode = createNode(
+      doc,
+      'div',
+      'agy-console-prompt-dialog-error' + (dialog.error ? '' : ' agy-hidden'),
+      dialog.error,
+    );
+    const confirm = createButton(
+      doc,
+      'agy-console-btn is-primary',
+      '导入所选（' + String(dialog.selectedIds.size) + '）',
+    );
+    confirm.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toolImportConfirm);
+    confirm.disabled = promptSaving || dialog.selectedIds.size === 0;
+    confirm.addEventListener('click', () => {
+      if (disposed || promptSaving) return;
+      confirmPromptToolImport();
+    });
+
+    const syncImportConfirmButton = (): void => {
+      confirm.textContent = '导入所选（' + String(dialog.selectedIds.size) + '）';
+      confirm.disabled = promptSaving || dialog.selectedIds.size === 0;
+      if (dialog.selectedIds.size > 0 && dialog.error) {
+        dialog.error = '';
+        errorNode.textContent = '';
+        errorNode.classList.add('agy-hidden');
+      }
+    };
+
+    const renderImportRows = (): void => {
+      list.replaceChildren();
+      const filtered = getFilteredEntries();
+      if (filtered.length === 0) {
+        list.append(createNode(doc, 'div', 'agy-console-prompt-empty', '没有匹配的预设条目'));
+        return;
+      }
+      for (const entry of filtered) {
+        const row = createNode(doc, 'label', 'agy-console-tool-import-row');
+        row.dataset.presetIdentifier = entry.identifier;
+        const cb = createNode(doc, 'input', 'agy-console-tool-import-checkbox');
+        cb.type = 'checkbox';
+        cb.checked = dialog.selectedIds.has(entry.identifier);
+        cb.addEventListener('change', () => {
+          if (!promptToolImportDialog) return;
+          if (cb.checked) promptToolImportDialog.selectedIds.add(entry.identifier);
+          else promptToolImportDialog.selectedIds.delete(entry.identifier);
+          syncImportConfirmButton();
+        });
+        const info = createNode(doc, 'div', 'agy-console-tool-import-info');
+        const headRow = createNode(doc, 'div', 'agy-console-tool-import-head');
+        headRow.append(
+          createNode(doc, 'span', 'agy-console-tool-import-name', entry.name),
+          createNode(
+            doc,
+            'span',
+            'agy-console-tool-tag ' + (entry.enabledInPreset ? 'is-on' : 'is-off'),
+            entry.enabledInPreset ? '原预设已启用' : '原预设已关闭',
+          ),
+          createNode(
+            doc,
+            'span',
+            'agy-console-tool-metrics' + (entry.exceedsWarning ? ' is-warn' : ''),
+            formatPromptBytes(entry.bytes) + ' · ' + String(entry.lines) + ' 行' +
+              (entry.exceedsWarning ? ' ⚠' : ''),
+          ),
+        );
+        info.append(headRow);
+        row.append(cb, info);
+        list.append(row);
+      }
+    };
+
+    searchInput.addEventListener('input', () => {
+      if (!promptToolImportDialog) return;
+      promptToolImportDialog.searchQuery = String(searchInput.value ?? '');
+      renderImportRows();
+    });
+
+    const selectAllBtn = createButton(doc, 'agy-console-btn', '全选');
+    selectAllBtn.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toolImportSelectAll);
+    selectAllBtn.addEventListener('click', () => {
+      if (!promptToolImportDialog) return;
+      for (const entry of getFilteredEntries()) {
+        promptToolImportDialog.selectedIds.add(entry.identifier);
+      }
+      renderImportRows();
+      syncImportConfirmButton();
+    });
+
+    const invertBtn = createButton(doc, 'agy-console-btn', '反选');
+    invertBtn.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toolImportInvert);
+    invertBtn.addEventListener('click', () => {
+      if (!promptToolImportDialog) return;
+      for (const entry of getFilteredEntries()) {
+        if (promptToolImportDialog.selectedIds.has(entry.identifier)) {
+          promptToolImportDialog.selectedIds.delete(entry.identifier);
+        } else {
+          promptToolImportDialog.selectedIds.add(entry.identifier);
+        }
+      }
+      renderImportRows();
+      syncImportConfirmButton();
+    });
+
+    toolbar.append(searchInput, selectAllBtn, invertBtn);
+    renderImportRows();
+    card.append(toolbar, list, errorNode);
+
+    const actions = createNode(doc, 'div', 'agy-console-prompt-dialog-actions');
+    const cancel = createButton(doc, 'agy-console-btn', CONSOLE_PROMPTS_DIALOG_CANCEL_TEXT);
+    cancel.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toolImportCancel);
+    cancel.addEventListener('click', () => {
+      if (disposed) return;
+      promptToolImportDialog = null;
+      render();
+    });
+    actions.append(cancel, confirm);
+    card.append(actions);
+    return card;
+  };
+
   const renderPromptOverlay = (): void => {
     promptDialogCountNode = null;
     promptDialogErrorNode = null;
     promptOverlay.replaceChildren();
     const dialog = promptDialog;
+    const toolDialog = promptToolDialog;
+    const toolImport = promptToolImportDialog;
     const unsaved = promptUnsavedOpen;
     const passthrough = promptPassthroughConfirm;
-    const visible = Boolean(passthrough) || Boolean(dialog) || unsaved;
+    const visible =
+      Boolean(passthrough) ||
+      Boolean(dialog) ||
+      Boolean(toolDialog) ||
+      Boolean(toolImport) ||
+      unsaved;
     promptOverlay.classList.toggle('agy-hidden', !visible);
     promptOverlay.dataset.open = visible ? 'true' : 'false';
     if (!visible) return;
@@ -8021,6 +8796,10 @@ export function createConsoleModal(
       promptOverlay.append(renderPromptPassthroughConfirmCard(passthrough));
     } else if (unsaved) {
       promptOverlay.append(renderPromptUnsavedCard());
+    } else if (toolImport) {
+      promptOverlay.append(renderPromptToolImportCard(toolImport));
+    } else if (toolDialog) {
+      promptOverlay.append(renderPromptToolDialogCard(toolDialog));
     } else if (dialog) {
       promptOverlay.append(renderPromptDialogCard(dialog));
     }
@@ -8152,7 +8931,10 @@ export function createConsoleModal(
     );
 
     const meta = createNode(doc, 'div', 'agy-console-prompt-head-meta');
-    const compiled = getEffectiveCompiled(promptConfigOrEmpty());
+    const compiled = getEffectiveCompiled(
+      promptConfigOrEmpty(),
+      promptLibraryScopeDir ? { scopeDir: promptLibraryScopeDir } : undefined,
+    );
     if (section === 'agents') {
       const bytes = utf8ByteLength(compiled.agents);
       const percent = Math.min(
@@ -9146,6 +9928,340 @@ export function createConsoleModal(
     return card;
   };
 
+  const formatToolSourceLabel = (kind?: ToolPromptSourceKind): string => {
+    if (kind === 'active_preset') return '当前预设';
+    if (kind === 'preset_json') return '预设 JSON';
+    return '自定义';
+  };
+
+  const renderToolPromptsSection = (): HTMLElement => {
+    const panel = createNode(doc, 'section', 'agy-console-tool-section');
+    panel.dataset.promptSection = 'toolPrompts';
+
+    const items = promptToolItems();
+    const mode = promptToolMode();
+    const readPolicy = promptToolReadPolicy();
+    const isAlwaysRead = readPolicy === 'always';
+    const skillFormatOn = mode === 'skill_format' || mode === 'native_skill';
+    const nativeSkillOn = mode === 'native_skill';
+    const enabledItems = getEnabledToolPrompts(items);
+    const catalogBytes =
+      enabledItems.length > 0
+        ? utf8ByteLength(
+            compileToolPromptCatalog(
+              enabledItems,
+              promptLibraryScopeDir || undefined,
+              mode,
+              readPolicy,
+            ),
+          )
+        : 0;
+    const readonly = isPromptFollowingGlobal();
+
+    const head = createNode(doc, 'div', 'agy-console-prompt-head');
+    const titleGroup = createNode(doc, 'div', 'agy-console-prompt-head-title');
+    titleGroup.append(
+      createNode(doc, 'h2', 'agy-console-prompt-section-title', '按需工具提示词（read_file）'),
+      renderPromptInfoButton('toolPrompts'),
+    );
+    const meta = createNode(doc, 'div', 'agy-console-prompt-head-meta');
+    const metaText =
+      enabledItems.length === 0
+        ? '0 条启用'
+        : nativeSkillOn
+          ? '已启用 ' +
+            String(enabledItems.length) +
+            ' 条 · 原生 Skill（授权 ' +
+            formatPromptBytes(catalogBytes) +
+            '）'
+          : skillFormatOn
+            ? '已启用 ' +
+              String(enabledItems.length) +
+              ' 条 · SKILL.md 目录 ' +
+              formatPromptBytes(catalogBytes)
+            : '已启用 ' + String(enabledItems.length) + ' 条 · 目录 ' + formatPromptBytes(catalogBytes);
+    meta.append(createNode(doc, 'span', 'agy-console-prompt-bytes', metaText));
+    head.append(titleGroup, meta);
+    panel.append(head);
+
+    const modeRow = createNode(doc, 'div', 'agy-console-tool-mode-row');
+
+    const skillFormatChip = createNode(doc, 'div', 'agy-console-tool-mode-chip');
+    skillFormatChip.append(
+      createNode(doc, 'span', 'agy-console-tool-mode-label', 'SKILL.md 格式封装'),
+    );
+    const skillFormatToggle = createButton(
+      doc,
+      'agy-console-prompt-toggle' + (skillFormatOn ? ' is-on' : ''),
+      '',
+    );
+    skillFormatToggle.setAttribute('role', 'switch');
+    skillFormatToggle.setAttribute('aria-checked', skillFormatOn ? 'true' : 'false');
+    skillFormatToggle.setAttribute('aria-label', 'SKILL.md 格式封装');
+    skillFormatToggle.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toolModeSkillFormat);
+    skillFormatToggle.disabled = readonly || promptSaving;
+    skillFormatToggle.append(createNode(doc, 'span', 'agy-console-prompt-toggle-knob'));
+    skillFormatToggle.addEventListener('click', () => {
+      if (disposed || readonly || promptSaving) return;
+      togglePromptToolSkillFormat();
+    });
+    skillFormatChip.append(skillFormatToggle);
+
+    const nativeSkillChip = createNode(doc, 'div', 'agy-console-tool-mode-chip');
+    nativeSkillChip.append(
+      createNode(doc, 'span', 'agy-console-tool-mode-label', '注册为原生 Skill'),
+    );
+    const nativeSkillToggle = createButton(
+      doc,
+      'agy-console-prompt-toggle' + (nativeSkillOn ? ' is-on' : ''),
+      '',
+    );
+    nativeSkillToggle.setAttribute('role', 'switch');
+    nativeSkillToggle.setAttribute('aria-checked', nativeSkillOn ? 'true' : 'false');
+    nativeSkillToggle.setAttribute('aria-label', '注册为原生 Skill');
+    nativeSkillToggle.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toolModeNativeSkill);
+    nativeSkillToggle.disabled = readonly || promptSaving;
+    nativeSkillToggle.append(createNode(doc, 'span', 'agy-console-prompt-toggle-knob'));
+    nativeSkillToggle.addEventListener('click', () => {
+      if (disposed || readonly || promptSaving) return;
+      togglePromptToolNativeSkill();
+    });
+    nativeSkillChip.append(nativeSkillToggle);
+
+    modeRow.append(skillFormatChip, nativeSkillChip);
+    panel.append(modeRow);
+
+    const actionsBar = createNode(doc, 'div', 'agy-console-tool-actions');
+    const readPresetBtn = createButton(doc, 'agy-console-btn', '一键读取当前预设');
+    readPresetBtn.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toolReadPreset);
+    readPresetBtn.disabled = readonly || promptSaving;
+    readPresetBtn.addEventListener('click', () => {
+      if (disposed || readonly || promptSaving) return;
+      handleReadActivePresetClick();
+    });
+
+    const fileInput = createNode(doc, 'input', 'agy-hidden');
+    fileInput.type = 'file';
+    fileInput.accept = '.json';
+    fileInput.setAttribute('aria-hidden', 'true');
+    fileInput.dataset.agyRole = 'tool-preset-file-input';
+    fileInput.addEventListener('change', () => {
+      const files = (fileInput as unknown as { files?: ArrayLike<File> | null }).files;
+      const file = files && files.length > 0 ? files[0] : null;
+      if (!file) return;
+      const fileName = typeof file.name === 'string' ? file.name : '';
+      const readPromise =
+        typeof (file as unknown as { text?: () => Promise<string> }).text === 'function'
+          ? (file as unknown as { text: () => Promise<string> }).text()
+          : new Promise<string>((resolve, reject) => {
+              try {
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result ?? ''));
+                reader.onerror = () => reject(new Error('文件读取失败'));
+                reader.readAsText(file);
+              } catch (err) {
+                reject(err);
+              }
+            });
+      void readPromise
+        .then((text) => {
+          handleImportPresetJsonText(text, fileName);
+        })
+        .catch(() => {
+          toast('读取预设 JSON 文件失败，请重试。');
+        })
+        .finally(() => {
+          try {
+            fileInput.value = '';
+          } catch {
+            // 忽略只读重置异常。
+          }
+        });
+    });
+
+    const importJsonBtn = createButton(doc, 'agy-console-btn', '导入预设 JSON');
+    importJsonBtn.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toolImportJson);
+    importJsonBtn.disabled = readonly || promptSaving;
+    importJsonBtn.addEventListener('click', () => {
+      if (disposed || readonly || promptSaving) return;
+      try {
+        fileInput.click();
+      } catch {
+        // 忽略模拟环境未实现 click。
+      }
+    });
+
+    const addCustomBtn = createButton(doc, 'agy-console-btn is-primary', '+ 添加自定义条目');
+    addCustomBtn.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toolAddCustom);
+    addCustomBtn.disabled = readonly || promptSaving;
+    addCustomBtn.addEventListener('click', () => {
+      if (disposed || readonly || promptSaving) return;
+      openPromptToolDialog('add');
+    });
+
+    const policyToggle = createNode(
+      doc,
+      'div',
+      'agy-console-tool-policy-toggle' + (readonly || promptSaving ? ' is-disabled' : ''),
+    );
+    policyToggle.setAttribute('data-agy-policy', readPolicy);
+
+    const onDemandLabel = createButton(
+      doc,
+      'agy-console-tool-policy-label' + (!isAlwaysRead ? ' is-active' : ' is-muted'),
+      '按需读取',
+    );
+    onDemandLabel.disabled = readonly || promptSaving;
+    onDemandLabel.setAttribute('data-agy-policy-option', 'on_demand');
+    onDemandLabel.addEventListener('click', () => {
+      if (disposed || readonly || promptSaving) return;
+      updatePromptToolReadPolicy('on_demand');
+    });
+
+    const policySwitchWrap = createNode(
+      doc,
+      'label',
+      'agy-console-switch agy-console-tool-policy-switch',
+    );
+    const policyCheckbox = createNode(doc, 'input', 'agy-console-switch-input');
+    policyCheckbox.type = 'checkbox';
+    policyCheckbox.checked = isAlwaysRead;
+    policyCheckbox.disabled = readonly || promptSaving;
+    policyCheckbox.setAttribute('role', 'switch');
+    policyCheckbox.setAttribute('aria-checked', isAlwaysRead ? 'true' : 'false');
+    policyCheckbox.setAttribute('aria-label', '工具提示词读取策略：按需读取或强制读取');
+    policyCheckbox.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toolReadPolicy);
+    policyCheckbox.addEventListener('change', () => {
+      if (disposed || readonly || promptSaving) return;
+      updatePromptToolReadPolicy(policyCheckbox.checked ? 'always' : 'on_demand');
+    });
+    const policyTrack = createNode(doc, 'span', 'agy-console-switch-track');
+    policySwitchWrap.append(policyCheckbox, policyTrack);
+
+    const alwaysLabel = createButton(
+      doc,
+      'agy-console-tool-policy-label' + (isAlwaysRead ? ' is-active' : ' is-muted'),
+      '强制读取',
+    );
+    alwaysLabel.disabled = readonly || promptSaving;
+    alwaysLabel.setAttribute('data-agy-policy-option', 'always');
+    alwaysLabel.addEventListener('click', () => {
+      if (disposed || readonly || promptSaving) return;
+      updatePromptToolReadPolicy('always');
+    });
+
+    policyToggle.append(onDemandLabel, policySwitchWrap, alwaysLabel);
+    actionsBar.append(readPresetBtn, importJsonBtn, addCustomBtn, policyToggle, fileInput);
+    panel.append(actionsBar);
+
+    const list = createNode(doc, 'div', 'agy-console-prompt-list agy-console-tool-list');
+    if (items.length === 0) {
+      list.append(
+        createNode(
+          doc,
+          'div',
+          'agy-console-prompt-empty',
+          '暂未添加按需工具提示词，可一键读取当前预设、导入预设 JSON 或添加自定义条目。',
+        ),
+      );
+    } else {
+      for (const item of items) {
+        const metrics = measureToolPromptText(item.content);
+        const card = createNode(
+          doc,
+          'div',
+          'agy-console-prompt-item agy-console-tool-item' + (item.enabled ? '' : ' is-disabled'),
+        );
+        card.dataset.toolPromptId = item.id;
+
+        const toggle = createButton(
+          doc,
+          'agy-console-prompt-toggle' + (item.enabled ? ' is-on' : ''),
+          '',
+        );
+        toggle.setAttribute('role', 'switch');
+        toggle.setAttribute('aria-checked', item.enabled ? 'true' : 'false');
+        toggle.setAttribute('aria-label', '启用 ' + (item.name || item.id));
+        toggle.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toolToggle);
+        toggle.dataset.toolPromptId = item.id;
+        toggle.disabled = readonly || promptSaving;
+        toggle.append(createNode(doc, 'span', 'agy-console-prompt-toggle-knob'));
+        toggle.addEventListener('click', () => {
+          if (disposed || readonly || promptSaving) return;
+          togglePromptToolItem(item.id);
+        });
+
+        const info = createNode(doc, 'div', 'agy-console-prompt-item-info');
+        const titleRow = createNode(doc, 'div', 'agy-console-tool-item-title-row');
+        titleRow.append(
+          createNode(doc, 'span', 'agy-console-prompt-item-name', item.name || item.id),
+          createNode(
+            doc,
+            'span',
+            'agy-console-tool-source-badge',
+            formatToolSourceLabel(item.source?.kind),
+          ),
+          createNode(
+            doc,
+            'span',
+            'agy-console-tool-metrics' + (metrics.exceedsWarning ? ' is-warn' : ''),
+            formatPromptBytes(metrics.bytes) + ' · ' + String(metrics.lines) + ' 行',
+          ),
+        );
+        if (metrics.exceedsWarning) {
+          const warnBadge = createNode(
+            doc,
+            'span',
+            'agy-console-tool-warn-badge',
+            '⚠ 可能截断',
+          );
+          warnBadge.title = '单条超过 42 KB 或 720 行，单次 read_file 可能触发截断，建议拆分。';
+          titleRow.append(warnBadge);
+        }
+        const trimmedDesc = item.description.trim();
+        const itemDescText = isAlwaysRead
+          ? trimmedDesc
+            ? '说明：' + trimmedDesc
+            : '默认必读（首次回复前读取）'
+          : '触发条件：' + (trimmedDesc || '按标题判断');
+        info.append(
+          titleRow,
+          createNode(doc, 'div', 'agy-console-tool-item-desc', itemDescText),
+        );
+
+        const itemActions = createNode(doc, 'div', 'agy-console-prompt-item-actions');
+        const editBtn = createButton(doc, 'agy-console-btn', '编辑');
+        editBtn.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toolEdit);
+        editBtn.dataset.toolPromptId = item.id;
+        editBtn.disabled = readonly || promptSaving;
+        editBtn.addEventListener('click', () => {
+          if (disposed || readonly || promptSaving) return;
+          openPromptToolDialog('edit', item.id);
+        });
+
+        const armed = promptToolDeleteArmedId === item.id;
+        const removeBtn = createButton(
+          doc,
+          'agy-console-btn' + (armed ? ' is-danger' : ''),
+          armed ? '确认删除' : '删除',
+        );
+        removeBtn.setAttribute('data-agy-action', CONSOLE_PROMPTS_ACTIONS.toolRemove);
+        removeBtn.dataset.toolPromptId = item.id;
+        removeBtn.disabled = readonly || promptSaving;
+        removeBtn.addEventListener('click', () => {
+          if (disposed || readonly || promptSaving) return;
+          removePromptToolItem(item.id);
+        });
+
+        itemActions.append(editBtn, removeBtn);
+        card.append(toggle, info, itemActions);
+        list.append(card);
+      }
+    }
+    panel.append(list);
+    return panel;
+  };
+
   const renderPromptsTab = (): void => {
     promptRawStatusNode = null;
     promptRawSaveNode = null;
@@ -9195,6 +10311,7 @@ export function createConsoleModal(
       for (const section of PROMPT_SECTIONS) {
         wrap.append(renderPromptSection(section));
       }
+      wrap.append(renderToolPromptsSection());
       root.append(wrap);
     }
     body.append(root);
@@ -9352,12 +10469,16 @@ export function createConsoleModal(
   const onDocumentKeyDown = (event: Event): void => {
     const key = (event as KeyboardEvent).key;
     if (key !== 'Escape' && key !== 'Esc') return;
-    // 第 5 页签：Esc 优先关闭「未保存确认框 / 添加编辑弹窗」，其次是 ⓘ 气泡。
-    if (promptUnsavedOpen || promptDialog) {
+    // 第 5 页签：Esc 优先关闭「未保存确认框 / 工具导入或编辑弹窗 / 添加编辑弹窗」，其次是 ⓘ 气泡。
+    if (promptUnsavedOpen || promptToolImportDialog || promptToolDialog || promptDialog) {
       if (promptUnsavedOpen) {
         promptUnsavedOpen = false;
         promptUnsavedError = '';
         promptPendingLeave = null;
+      } else if (promptToolImportDialog) {
+        promptToolImportDialog = null;
+      } else if (promptToolDialog) {
+        promptToolDialog = null;
       } else {
         promptDialog = null;
       }
@@ -9396,9 +10517,17 @@ export function createConsoleModal(
 
   const open = (initialTab?: ConsoleTab): void => {
     if (disposed) return;
+    const wasDocked = docked;
     // 收边态下再点「控制台」：先展开悬浮窗，而不是立刻关闭。
     if (docked) undock();
-    activeTab = normalizeTab(initialTab ?? activeTab);
+    const targetTab: ConsoleTab =
+      initialTab !== undefined
+        ? normalizeTab(initialTab)
+        : wasDocked
+          ? activeTab
+          : (rememberedTab ?? readRememberedTabFromStorage() ?? DEFAULT_CONSOLE_TAB);
+    activeTab = targetTab;
+    rememberTab(activeTab);
     opened = true;
     backdrop.classList.remove('agy-hidden');
     backdrop.dataset.open = 'true';
@@ -9429,6 +10558,7 @@ export function createConsoleModal(
 
   const closeInternal = (): void => {
     if (!opened) return;
+    rememberTab(activeTab);
     opened = false;
     docked = false;
     backdrop.classList.add('agy-hidden');
@@ -9465,12 +10595,15 @@ export function createConsoleModal(
     // 第 5 页签：关窗即收起气泡与弹窗，并解除「未识别内容」二次确认武装态。
     closePromptInfo();
     promptDialog = null;
+    promptToolDialog = null;
+    promptToolImportDialog = null;
     promptUnsavedOpen = false;
     promptUnsavedError = '';
     promptPendingLeave = null;
     clearPromptDiscardArm();
     // 会话作用域的原地二次确认同样绝不允许跨窗口残留。
     clearPromptScopeResetArm();
+    clearPromptToolDeleteArm();
   };
 
   /**
@@ -9488,6 +10621,7 @@ export function createConsoleModal(
   /** 真正落地一次跨 Tab 切换（已通过 Raw 未保存离开闸门）。 */
   const applyTab = (next: ConsoleTab): void => {
     activeTab = next;
+    rememberTab(next);
     modeConfirmExpanded = false;
     // 只有真正跨 Tab 切换才把滚动位置归零。
     render({ resetScroll: true });
@@ -9711,7 +10845,10 @@ export function createConsoleModal(
       clearPromptInfoTimers();
       clearPromptDiscardArm();
       clearPromptScopeResetArm();
+      clearPromptToolDeleteArm();
       promptDialog = null;
+      promptToolDialog = null;
+      promptToolImportDialog = null;
       promptUnsavedOpen = false;
       promptUnsavedError = '';
       promptPendingLeave = null;

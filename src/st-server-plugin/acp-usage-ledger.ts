@@ -49,8 +49,10 @@ import type {
 export const MAX_LEDGER_RECORDS = 500;
 /** 按日归档桶的最大保留天数（约 3 年，防止极长期运行导致文件无限增长）。 */
 export const MAX_DAILY_ARCHIVE_DAYS = 1095;
-/** 官方额度查询的最小冷却时间（毫秒）。 */
+/** 官方额度手动查询的最小冷却时间（毫秒，30 秒）。 */
 export const OFFICIAL_QUOTA_COOLDOWN_MS = 30_000;
+/** 进入网页时自动静默刷新官方额度的冷却时间（毫秒，10 分钟）。 */
+export const OFFICIAL_QUOTA_AUTO_COOLDOWN_MS = 10 * 60 * 1000;
 /** 官方额度 CLI 的默认超时（毫秒）。 */
 export const OFFICIAL_QUOTA_TIMEOUT_MS = 30_000;
 /** 账本持久化文件名（位于 `<dataDir>` 下）。 */
@@ -1740,10 +1742,15 @@ export interface AcpUsageLedger {
   /**
    * 显式刷新一次官方额度。
    *
-   * @param options.bypassCooldown 为 true 时仅本次跳过 60s 冷却（换号成功后需要
+   * @param options.bypassCooldown 为 true 时仅本次跳过冷却（换号成功后需要
    *   立刻把新号额度拉回来）；缺省 false = 100% 既有行为。
+   * @param options.minIntervalMs 可选的更长冷却窗口（例如进网页自动刷新使用 10 分钟），
+   *   同时校验内存 `lastAttemptAt` 与落盘 `quotaFetchedAt`。
    */
-  refreshOfficialQuota(options?: { bypassCooldown?: boolean }): Promise<AcpQuotaRefreshResponse>;
+  refreshOfficialQuota(options?: {
+    bypassCooldown?: boolean;
+    minIntervalMs?: number;
+  }): Promise<AcpQuotaRefreshResponse>;
   getUsageOverview(options?: { sessionId?: string; chatLabel?: string }): AcpUsageOverview;
   getDashboard(
     periodRaw: unknown,
@@ -2312,19 +2319,40 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
    * options.bypassCooldown === true 时仅本次跳过冷却（换号后强刷一次），缺省
    * false 保持既有 60s 冷却与全部既有单测行为不变。
    */
-  const refreshOfficialQuota = (
-    options?: { bypassCooldown?: boolean },
-  ): Promise<AcpQuotaRefreshResponse> => {
+  const refreshOfficialQuota = (options?: {
+    bypassCooldown?: boolean;
+    minIntervalMs?: number;
+  }): Promise<AcpQuotaRefreshResponse> => {
     if (inFlight) return inFlight;
-    // 冷却绕过只对「本次显式调用」生效（换号成功后立刻拉新号额度），
-    // 缺省 false 时与既有 60s 冷却行为逐字节一致。
-    if (options?.bypassCooldown !== true && cooldownRemainingMs() > 0) {
-      return Promise.resolve({
-        ok: true,
-        refreshed: false,
-        cooldown: true,
-        quota: getQuotaSnapshot(),
-      });
+    if (options?.bypassCooldown !== true) {
+      const customMinInterval =
+        typeof options?.minIntervalMs === 'number' &&
+        Number.isFinite(options.minIntervalMs) &&
+        options.minIntervalMs > 0
+          ? options.minIntervalMs
+          : null;
+      if (customMinInterval !== null) {
+        // 自动刷新同时参考内存 lastAttemptAt（防失败死循环）与落盘 quotaFetchedAt（防重启后重复刷）。
+        const lastBaseline = Math.max(lastAttemptAt ?? 0, quotaFetchedAt ?? 0);
+        if (lastBaseline > 0) {
+          const elapsed = nowMs() - lastBaseline;
+          if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < customMinInterval) {
+            return Promise.resolve({
+              ok: true,
+              refreshed: false,
+              cooldown: true,
+              quota: getQuotaSnapshot(),
+            });
+          }
+        }
+      } else if (cooldownRemainingMs() > 0) {
+        return Promise.resolve({
+          ok: true,
+          refreshed: false,
+          cooldown: true,
+          quota: getQuotaSnapshot(),
+        });
+      }
     }
     const task = runRefresh();
     inFlight = task;

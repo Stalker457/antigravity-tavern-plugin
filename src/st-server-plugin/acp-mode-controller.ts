@@ -22,7 +22,12 @@ import {
   DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND,
   cleanupStaleTailDispatches,
   syncWorkspaceAgentsMd,
+  type NarrativeToolGuardrailMode,
 } from '../acp-driver/index.js';
+import {
+  getEnabledToolPrompts,
+  resolveToolPromptReadPolicy,
+} from '../shared/prompt-layers.js';
 import {
   AcpPromptLayersStore,
   createAcpPromptLayersStore,
@@ -65,6 +70,7 @@ import {
   type AcpEngineBridge,
   type AcpFallbackModels,
   type AcpManagerLike,
+  type AcpModelsPayload,
   type AcpRequestLike,
   type AcpResponseLike,
   type AcpStatusPayload,
@@ -864,9 +870,10 @@ export class AcpModeController {
    * 只在用户显式点击时执行**一次**（带缓存与并发去重由账本负责），
    * 绝不注册任何 `setInterval` 轮询。
    */
-  async refreshOfficialQuota(
-    options?: { bypassCooldown?: boolean },
-  ): Promise<AcpQuotaRefreshResponse> {
+  async refreshOfficialQuota(options?: {
+    bypassCooldown?: boolean;
+    minIntervalMs?: number;
+  }): Promise<AcpQuotaRefreshResponse> {
     const result = await this.usageLedger.refreshOfficialQuota(options);
     if (result.refreshed) {
       this.broadcastStatus();
@@ -1300,8 +1307,37 @@ export class AcpModeController {
     } catch (error) {
       this.log('warn', 'AGENTS.md 同步失败 code=' + describeControllerErrorCode(error));
     }
+    try {
+      store.syncToolPromptFiles(chatKey || undefined);
+    } catch (error) {
+      this.log('warn', 'tool prompt library 同步失败 code=' + describeControllerErrorCode(error));
+    }
 
-    // 2) Layer 0 系统层：恒由会话管理器前置内置禁工具护栏。
+    // 2) Layer 0 系统层：恒由会话管理器前置内置禁工具护栏（启用工具提示词时自动豁免白名单 read_file）。
+    let desiredToolGuardrailMode: NarrativeToolGuardrailMode = 'none';
+    try {
+      const effectiveCfg = store.getConfig(chatKey || undefined);
+      if (getEnabledToolPrompts(effectiveCfg?.toolPrompts).length > 0) {
+        desiredToolGuardrailMode = resolveToolPromptReadPolicy(effectiveCfg?.toolPromptReadPolicy);
+      }
+    } catch {
+      desiredToolGuardrailMode = 'none';
+    }
+    try {
+      const engine = this.engine as AcpChatEngine & {
+        setToolGuardrailMode?: (mode: NarrativeToolGuardrailMode) => boolean;
+      };
+      if (typeof engine.setToolGuardrailMode === 'function') {
+        engine.setToolGuardrailMode(desiredToolGuardrailMode);
+      } else {
+        const manager = this.manager as
+          | (AcpManagerLike & { setToolGuardrailMode?: (mode: NarrativeToolGuardrailMode) => void })
+          | null;
+        manager?.setToolGuardrailMode?.(desiredToolGuardrailMode);
+      }
+    } catch {
+      // 降级静默处理。
+    }
     let applied = false;
     try {
       const engine = this.engine as AcpChatEngine & {
@@ -1668,6 +1704,64 @@ export class AcpModeController {
       ok: true,
       ...this.getPromptLayersPayload({ scope: 'chat', chatKey }),
     });
+  }
+
+  /**
+   * `POST /ui/acp/prompt-layers/tool-prompts/sync`：前端临发包宏展开同步。
+   *
+   * 只原子更新已启用白名单条目的 `.md` 文件，绝不触碰 `AGENTS.md` 与持久化模板。
+   */
+  handleSyncToolPrompts(req: AcpModeRequestLike, res: AcpResponseLike): void {
+    const store = this.promptLayersStore;
+    if (!store) {
+      this.writeJson(res, 500, {
+        ok: false,
+        error: 'PROMPT_LAYERS_UNAVAILABLE',
+        message: '提示词编排存储未启用。',
+      });
+      return;
+    }
+    const body = readBody(req);
+    const scope = body.scope === 'chat' ? 'chat' : 'global';
+    const chatKey = normalizeAcpChatKey(
+      typeof body.chatKey === 'string' ? body.chatKey : this.readPromptLayersChatKey(req),
+    );
+    const items = Array.isArray(body.items) ? body.items : null;
+    if (!items) {
+      this.writeJson(res, 400, {
+        ok: false,
+        error: 'INVALID_CONFIG',
+        message: '缺少有效的 items 数组。',
+      });
+      return;
+    }
+    try {
+      const result = store.syncToolPromptsExpanded({
+        scope,
+        ...(chatKey ? { chatKey } : {}),
+        items: items as Array<{ id: string; content: string }>,
+      });
+      this.writeJson(res, 200, {
+        ok: true,
+        updatedCount: result.updatedCount,
+      });
+    } catch (error) {
+      const described = describePromptLayersStoreError(error);
+      if (described?.code === 'INVALID_CONFIG') {
+        this.writeJson(res, 400, {
+          ok: false,
+          error: 'INVALID_CONFIG',
+          message: described.message,
+        });
+        return;
+      }
+      this.log('warn', 'tool prompt sync failed code=' + describeControllerErrorCode(error));
+      this.writeJson(res, 500, {
+        ok: false,
+        error: 'TOOL_PROMPT_SYNC_FAILED',
+        message: '工具提示词同步失败。',
+      });
+    }
   }
 
   /**
@@ -2285,6 +2379,23 @@ export class AcpModeController {
     });
   }
 
+  /** 广播 `MODELS_UPDATED`（仅在后台静默刷新发现模型列表真正变化时推送）。 */
+  broadcastModelsUpdated(
+    models: ReadonlyArray<{ id: string; label: string }>,
+    fetchedAt: number = Date.now(),
+  ): void {
+    if (!Array.isArray(models) || models.length === 0) return;
+    const selectedModel = String(this.engine.buildStatusFields(undefined, false).selectedModel ?? '').trim();
+    const staleSelectedModel =
+      selectedModel.length > 0 && !models.some((item) => item.id === selectedModel);
+    this.broadcast('MODELS_UPDATED', {
+      models: models.map((item) => ({ id: item.id, label: item.label })),
+      selectedModel,
+      staleSelectedModel,
+      fetchedAt: Number.isFinite(fetchedAt) && fetchedAt > 0 ? Math.trunc(fetchedAt) : Date.now(),
+    });
+  }
+
   /**
    * 向 ACP SSE 池广播 ENGINE_MODE_CHANGED。
    *
@@ -2363,7 +2474,7 @@ export class AcpModeController {
     req: AcpModeRequestLike,
     res: AcpResponseLike,
     fallback?: () => Promise<AcpFallbackModels | null>,
-  ): Promise<void> {
+  ): Promise<AcpModelsPayload> {
     const refresh = readQueryValue(req, 'refresh');
     const payload = await this.engine.listModels({
       refresh: refresh === '1' || refresh === 'true',
@@ -2379,6 +2490,7 @@ export class AcpModeController {
       ...(payload.error ? { error: payload.error } : {}),
       engineMode: 'acp',
     });
+    return payload;
   }
 
   /** POST /ui/model：写入 ACP 全局模型并广播状态。 */
@@ -2431,6 +2543,11 @@ export class AcpModeController {
         } catch (error) {
           // 只记脱敏错误码，绝不回显任何提示词正文。
           this.log('warn', 'AGENTS.md 切换同步失败 code=' + describeControllerErrorCode(error));
+        }
+        try {
+          store.syncToolPromptFiles(active);
+        } catch (error) {
+          this.log('warn', 'tool prompt library 切换同步失败 code=' + describeControllerErrorCode(error));
         }
       }
     }

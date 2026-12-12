@@ -76,8 +76,10 @@ import type {
   ConversationTitleInfo,
 } from '../shared/agy-conversation-api.js';
 import {
+  createAgyModelsSwrCache,
   fetchAvailableAgyModels,
   normalizeAgyModelId,
+  type AgyModelsSwrCache,
 } from '../shared/agy-models.js';
 import {
   readBridgeSecretMeta,
@@ -87,6 +89,7 @@ import {
 import {
   createAcpUsageLedger,
   normalizeUsagePeriod,
+  OFFICIAL_QUOTA_AUTO_COOLDOWN_MS,
   type AcpQuotaRefreshResponse,
   type AcpUsageDashboardResponse,
   type AcpUsageLedger,
@@ -137,9 +140,9 @@ const LAUNCHER_MODELS_PATH = '/_launcher/models';
 const LAUNCHER_TITLE_TIMEOUT_MS = 1_500;
 
 /** 模型列表拉取超时（需容纳一次 `agy models` 子进程，故比标题宽松）。 */
-const LAUNCHER_MODELS_TIMEOUT_MS = 12_000;
+const LAUNCHER_MODELS_TIMEOUT_MS = 26_000;
 
-/** 无桌面 Launcher 时本机直连 CLI 的模型列表缓存有效期（10 分钟）。 */
+/** 无桌面 Launcher 时本机直连 CLI 的模型列表 SWR 后台刷新周期（10 分钟；到期后 0ms 返回旧缓存并后台静默更新）。 */
 const LOCAL_AGY_MODELS_CACHE_TTL_MS = 600_000;
 
 /**
@@ -409,6 +412,8 @@ function ensureAuthManager(): AcpAuthManager | null {
  * 只认 `index.ts` 自己的 10 分钟内存缓存：**绝不**在此触发任何 CLI / 网络调用。
  */
 let cachedModelsSnapshot: AgyModelsResponse | null = null;
+/** 本机磁盘持久化 + Stale-While-Revalidate 模型缓存控制器（exit() 时释放）。 */
+let localModelsSwrRef: AgyModelsSwrCache | null = null;
 
 function hasCachedAvailableModels(): boolean {
   const cached = cachedModelsSnapshot;
@@ -3991,28 +3996,48 @@ export async function init(router: RouterLike): Promise<void> {
    * 解析同名项目的 `projectId`（**绝不猜测**最近活跃会话）。
    */
   /**
-   * 无桌面 Launcher（路线 1 无头 CLI / NAS / remoteStUrl 远端 ST）时的本机模型列表缓存。
-   *
-   * 只缓存成功结果：CLI 恢复后下一拍立刻可用，绝不让失败结果卡满 10 分钟。
+   * 无桌面 Launcher（路线 1 无头 CLI / NAS / remoteStUrl 远端 ST）时的本机模型列表缓存：
+   * - 启动时自动从 `<pluginDataDir>/agy-models-cache.json` 回填，重启后首次打开即可 0ms 显示可选；
+   * - 超过 30 分钟后采用 Stale-While-Revalidate：前台立刻返回已有模型，后台单飞静默刷新并原子落盘。
+   * - 该路径永不 throw：首次无缓存且 CLI 缺失 / 超时时统一降级为 available:false。
    */
-  let localAgyModelsCache: { fetchedAt: number; response: AgyModelsResponse } | null =
-    null;
+  localModelsSwrRef?.dispose();
+  const localModelsSwr = createAgyModelsSwrCache({
+    pluginDataDir,
+    ttlMs: LOCAL_AGY_MODELS_CACHE_TTL_MS,
+    fetcher: () => fetchAvailableAgyModels(),
+    onUpdated: (entry, info) => {
+      cachedModelsSnapshot = {
+        ok: true,
+        available: true,
+        models: entry.models,
+        selectedModel: '',
+        staleSelectedModel: false,
+        fetchedAt: entry.fetchedAt,
+      };
+      // 仅当模型列表相对旧缓存确实发生变化时，才通过 SSE 推送给前端刷新并提示；无变化保持静默。
+      if (info.changed && info.hadPrevious && isAcpBranchActive()) {
+        acpController?.broadcastModelsUpdated(entry.models, entry.fetchedAt);
+      }
+    },
+  });
+  localModelsSwrRef = localModelsSwr;
+  const initialPersistedModels = localModelsSwr.peek();
+  if (initialPersistedModels && initialPersistedModels.models.length > 0) {
+    cachedModelsSnapshot = {
+      ok: true,
+      available: true,
+      models: initialPersistedModels.models,
+      selectedModel: '',
+      staleSelectedModel: false,
+      fetchedAt: initialPersistedModels.fetchedAt,
+    };
+  }
 
-  /**
-   * 拉取当前账号真实可用的模型列表（AGY CLI，带 10 分钟内存缓存）。
-   *
-   * 该路径永不 throw：CLI 缺失 / 超时 / 无模型时统一降级为 available:false。
-   */
   const fetchAgyModelsLocally = async (
     refresh: boolean,
   ): Promise<AgyModelsResponse> => {
-    if (!refresh && localAgyModelsCache) {
-      const age = Date.now() - localAgyModelsCache.fetchedAt;
-      if (Number.isFinite(age) && age >= 0 && age < LOCAL_AGY_MODELS_CACHE_TTL_MS) {
-        return { ...localAgyModelsCache.response };
-      }
-    }
-    const fetched = await fetchAvailableAgyModels();
+    const fetched = await localModelsSwr.get(refresh);
     const response: AgyModelsResponse = {
       ok: fetched.ok === true,
       available: fetched.available === true,
@@ -4022,9 +4047,6 @@ export async function init(router: RouterLike): Promise<void> {
       fetchedAt: fetched.fetchedAt,
       ...(fetched.error ? { error: fetched.error } : {}),
     };
-    if (response.available && response.models.length > 0) {
-      localAgyModelsCache = { fetchedAt: response.fetchedAt ?? Date.now(), response };
-    }
     // #8：把「最近一次真实的模型可用性」留在模块级只读快照里，供登录态判定复用。
     cachedModelsSnapshot = response;
     return { ...response };
@@ -4518,6 +4540,11 @@ export async function init(router: RouterLike): Promise<void> {
       if (rejectCrossSite(req, res)) return;
       // 首次按需探测 1 次（之后纯内存）：正常额度刷新**绝不**重新探测邮箱。
       await ensureAccountEmailCachedSafe();
+      // 手动点击刷新额度（非 30s 冷却期）：并发顺手刷新一次模型列表（不阻塞额度返回；变动时 SSE 推送并提示）。
+      const quotaInCooldown = (currentQuotaSnapshot()?.cooldownRemainingSec ?? 0) > 0;
+      if (!quotaInCooldown && !isAcpDisabledByEnv() && !modelsFetchOverride) {
+        void localModelsSwr.get(true).catch(() => {});
+      }
       const refreshed = isAcpBranchActive()
         ? await acpController!.refreshOfficialQuota()
         : await (async () => {
@@ -5217,6 +5244,67 @@ export async function init(router: RouterLike): Promise<void> {
   );
 
   /**
+   * POST /ui/acp/prompt-layers/tool-prompts/sync：前端临发包宏展开同步。
+   *
+   * 只接受当前生效作用域内已启用的白名单条目 ID，仅原子更新对应 `.md` 文件，
+   * 绝不触碰 `AGENTS.md` 与 `acp-prompt-layers.json`。
+   */
+  router.post(
+    '/ui/acp/prompt-layers/tool-prompts/sync',
+    guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
+      setNoStore(res);
+      if (isAcpBranchActive()) {
+        acpController!.handleSyncToolPrompts(
+          req as BridgeRequestLike,
+          res as BridgeResponseLike,
+        );
+        return;
+      }
+      const store = getPromptLayersStore();
+      const body = bodyOf(req as BridgeRequestLike);
+      const scope = body?.scope === 'chat' ? 'chat' : 'global';
+      const chatKey = typeof body?.chatKey === 'string' ? body.chatKey.trim() : '';
+      const items = Array.isArray(body?.items) ? body.items : null;
+      if (!items) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'INVALID_CONFIG',
+          message: '缺少有效的 items 数组。',
+        });
+        return;
+      }
+      try {
+        const result = store.syncToolPromptsExpanded({
+          scope,
+          ...(chatKey ? { chatKey } : {}),
+          items: items as Array<{ id: string; content: string }>,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          updatedCount: result.updatedCount,
+        });
+      } catch (error) {
+        const described = readPromptLayersStoreError(error);
+        if (described.code === 'INVALID_CONFIG') {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'INVALID_CONFIG',
+            message: described.message,
+          });
+          return;
+        }
+        bridgeLog('tool prompt sync failed');
+        sendJson(res, 500, {
+          ok: false,
+          error: 'TOOL_PROMPT_SYNC_FAILED',
+          message: '工具提示词同步失败。',
+        });
+      }
+    }),
+  );
+
+  /**
    * POST /ui/restart-service：一键重启本机 SillyTavern（**双模式通用**）。
    *
    * 时序红线：Launcher 的 `/_launcher/reload-st` 会向当前 ST 进程发 `SIGTERM`，
@@ -5592,12 +5680,61 @@ export async function init(router: RouterLike): Promise<void> {
    * 洁净分流：ACP 模式挂到控制器自己的独立客户端池（25s 心跳 + 干净 HELLO），
    * 安全模式仍由协调器承担（逐字节不变）。
    */
+  /**
+   * 进入酒馆网页（建立 ACP SSE 连接）时，按 10 分钟冷却静默校验一次官方额度。
+   *
+   * - 零定时器、零阻塞：首帧 `HELLO` 依然 0ms 立即推送磁盘缓存快照；
+   * - 10 分钟内重复刷新网页 / 多标签页同时打开直接命中冷却与单飞锁（零子进程）；
+   * - 刷新成功后 `refreshOfficialQuota` 自动 `broadcastStatus()` 无感更新状态栏双环。
+   */
+  const triggerPageOpenQuotaRefreshIfNeeded = (): void => {
+    if (isAcpDisabledByEnv() || !isAcpBranchActive()) return;
+    const controller = acpController;
+    if (!controller) return;
+    void controller
+      .refreshOfficialQuota({ minIntervalMs: OFFICIAL_QUOTA_AUTO_COOLDOWN_MS })
+      .then(async (refreshed) => {
+        if (refreshed.cooldown === true) return;
+        const quotaAvailable = refreshed.quota?.available === true;
+        const quotaPools = Array.isArray(refreshed.quota?.pools) ? refreshed.quota.pools.length : 0;
+        if (refreshed.refreshed === true && quotaAvailable) {
+          if (!currentAccountLabel()) {
+            try {
+              const manager = ensureAuthManager();
+              if (manager) await manager.refreshAccountEmail({ bypassCooldown: true });
+              if (isAcpBranchActive()) acpController?.broadcastStatus();
+            } catch {
+              // 自愈邮箱失败不影响已刷新的额度。
+            }
+          }
+          acpDiagnosticLog.record({
+            level: 'info',
+            category: 'quota',
+            summary: '进入网页已自动刷新官方剩余额度',
+            meta: { available: true, pools: quotaPools },
+          });
+        } else if (!quotaAvailable) {
+          acpDiagnosticLog.record({
+            level: 'warn',
+            category: 'quota',
+            summary: '进入网页自动刷新官方剩余额度未返回可用数据',
+            errorCode: String(refreshed.quota?.error ?? '').trim() || 'ACP_QUOTA_UNAVAILABLE',
+            meta: { available: false, pools: quotaPools },
+          });
+        }
+      })
+      .catch(() => {
+        // 进网页静默刷新绝不抛错或阻断主链路。
+      });
+  };
+
   router.get(
     '/events',
     guard(async (req, res) => {
       const bridgeReq = req as BridgeRequestLike;
       if (isAcpBranchActive()) {
         acpController!.attachSseClient(bridgeReq, res as BridgeResponseLike);
+        triggerPageOpenQuotaRefreshIfNeeded();
         return;
       }
       // P1-9：客户端半开断连（TCP 已断但未发 FIN）时，向 SSE 响应写帧会触发
@@ -5769,11 +5906,23 @@ export async function init(router: RouterLike): Promise<void> {
       // 但它不构成生成链路 —— 真正的闸门在 /v1/chat/completions 入口。
       // 洁净分流：ACP 侧优先真实 ACP 列表，为空时回退本机 CLI 列表实现。
       if (isAcpBranchActive()) {
-        await acpController!.handleListModels(bridgeReq, res as BridgeResponseLike, async () =>
-          // 回退实现（安全模式本机 CLI / Launcher 代理）的失败原因同样必须先脱敏：
-          // ACP 侧会把它逐字塞进 `error`，裸退出码 `"1"` 正是这样漏到真机 UI 的。
-          normalizeModelsResponseError(await coordinator!.handleListModels({ refresh })) ?? null,
+        const listed = await acpController!.handleListModels(
+          bridgeReq,
+          res as BridgeResponseLike,
+          async () =>
+            // 回退实现（安全模式本机 CLI / Launcher 代理）的失败原因同样必须先脱敏：
+            // ACP 侧会把它逐字塞进 `error`，裸退出码 `"1"` 正是这样漏到真机 UI 的。
+            normalizeModelsResponseError(await coordinator!.handleListModels({ refresh })) ?? null,
         );
+        // 若磁盘缓存尚未建立且 ACP 内存会话已拿到真实模型列表，顺手回写磁盘缓存，重启后即刻 0ms 可选。
+        if (
+          listed?.available === true &&
+          Array.isArray(listed.models) &&
+          listed.models.length > 0 &&
+          !localModelsSwr.peek()
+        ) {
+          localModelsSwr.seed(listed.models, listed.fetchedAt);
+        }
         return;
       }
       // P1 修复：失败时绝不把裸退出码（如 "1"）等内部短码原样下发给 UI。
@@ -6460,6 +6609,8 @@ export async function exit(): Promise<void> {
   launcherReloadOverride = null;
   accountProbeOverride = null;
   modelsFetchOverride = null;
+  localModelsSwrRef?.dispose();
+  localModelsSwrRef = null;
   cachedModelsSnapshot = null;
   v1PortOverride = null;
   authenticatedOverride = null;

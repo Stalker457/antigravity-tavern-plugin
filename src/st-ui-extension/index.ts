@@ -6902,9 +6902,9 @@ async function bootstrap(): Promise<void> {
     onSwitchEngineMode: (confirm) => {
       if (confirm === true) void onSwitchToAcpMode();
     },
-    // W4 统一入口：「控制台」开关按钮打开同一个「用量与控制台」弹窗（默认控制中心）。
+    // W4 统一入口：「控制台」开关按钮按上次记忆页签切换开合（首次默认控制中心）。
     onOpenConsole: () => {
-      consoleModal?.toggle('control');
+      consoleModal?.toggle();
     },
     onWidescreen: () => void onOpenWidescreen(),
     // Step 14-Fix：静默待机态显式接管主控。

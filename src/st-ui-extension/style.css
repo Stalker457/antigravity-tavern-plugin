@@ -6209,7 +6209,8 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 
 /* ---------------- 三区标题区 ---------------- */
 
-#agy-console-modal .agy-console-prompt-section {
+#agy-console-modal .agy-console-prompt-section,
+#agy-console-modal .agy-console-tool-section {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -6400,6 +6401,10 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   line-height: 1.6;
 }
 
+#agy-console-modal .agy-console-prompt-popover.is-wide {
+  width: 348px;
+}
+
 #agy-console-modal .agy-console-prompt-popover.agy-hidden {
   display: none;
 }
@@ -6412,6 +6417,25 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 
 #agy-console-modal .agy-console-prompt-popover-line {
   overflow-wrap: anywhere;
+}
+
+#agy-console-modal .agy-console-prompt-popover-line.is-heading {
+  margin-top: 2px;
+  color: #e6edf3;
+  font-weight: 600;
+}
+
+#agy-console-modal .agy-console-prompt-popover-line.is-bullet {
+  padding-left: 8px;
+  border-left: 2px solid rgba(59, 130, 246, 0.38);
+  color: #b7c2ce;
+}
+
+#agy-console-modal .agy-console-prompt-popover-line.is-note {
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  color: #9aa6b4;
 }
 
 /* ---------------- 未识别内容提示条（琥珀黄描边） ---------------- */
@@ -7241,7 +7265,8 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
     height: auto;
   }
 
-  #agy-console-modal .agy-console-prompt-section {
+  #agy-console-modal .agy-console-prompt-section,
+#agy-console-modal .agy-console-tool-section {
     padding: 10px 11px;
   }
 
@@ -7292,4 +7317,240 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
     padding: 2px 8px;
     font-size: 11px;
   }
+}
+
+/* ---------------- 第 4 区：按需工具提示词（read_file） ---------------- */
+
+#agy-console-modal .agy-console-tool-mode-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 8px 0 10px;
+}
+
+#agy-console-modal .agy-console-tool-mode-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.025);
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-tool-mode-label {
+  color: #e6edf3;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 520px) {
+  #agy-console-modal .agy-console-tool-mode-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+#agy-console-modal .agy-console-tool-hint {
+  margin: 8px 0 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(59, 130, 246, 0.08);
+  border: 1px solid rgba(59, 130, 246, 0.22);
+  color: #cbd5e1;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+#agy-console-modal .agy-console-tool-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+#agy-console-modal .agy-console-tool-policy-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 0 auto;
+  min-height: 28px;
+  padding: 0 2px;
+}
+
+#agy-console-modal .agy-console-tool-policy-toggle.is-disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+#agy-console-modal .agy-console-tool-policy-label {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 2px 3px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: color 0.15s ease, opacity 0.15s ease;
+}
+
+#agy-console-modal .agy-console-tool-policy-label.is-active {
+  color: #f8fafc;
+  font-weight: 600;
+}
+
+#agy-console-modal .agy-console-tool-policy-label.is-muted {
+  color: #64748b;
+  font-weight: 400;
+}
+
+#agy-console-modal .agy-console-tool-policy-label:hover:not(:disabled) {
+  color: #e2e8f0;
+}
+
+#agy-console-modal .agy-console-tool-policy-label:focus-visible {
+  outline: 2px solid rgba(96, 165, 250, 0.75);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+#agy-console-modal .agy-console-tool-policy-switch {
+  min-height: 24px;
+  padding-inline-start: 0;
+}
+
+#agy-console-modal .agy-console-tool-policy-switch .agy-console-switch-track {
+  border-color: #2563eb;
+  background: #2563eb;
+}
+
+#agy-console-modal .agy-console-tool-policy-switch .agy-console-switch-track::after {
+  background: #ffffff;
+}
+
+#agy-console-modal .agy-console-tool-policy-switch .agy-console-switch-input:checked + .agy-console-switch-track {
+  border-color: #3b82f6;
+  background: #3b82f6;
+}
+
+#agy-console-modal .agy-console-tool-item-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+#agy-console-modal .agy-console-tool-source-badge,
+#agy-console-modal .agy-console-tool-metrics,
+#agy-console-modal .agy-console-tool-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  background: rgba(148, 163, 184, 0.14);
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+
+#agy-console-modal .agy-console-tool-tag.is-on {
+  background: rgba(34, 197, 94, 0.15);
+  color: #4ade80;
+}
+
+#agy-console-modal .agy-console-tool-tag.is-off {
+  background: rgba(148, 163, 184, 0.12);
+  color: #94a3b8;
+}
+
+#agy-console-modal .agy-console-tool-metrics.is-warn,
+#agy-console-modal .agy-console-tool-warn-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+  font-weight: 600;
+}
+
+#agy-console-modal .agy-console-tool-item-desc {
+  margin-top: 3px;
+  color: #94a3b8;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+#agy-console-modal .agy-console-tool-dialog-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #cbd5e1;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+#agy-console-modal .agy-console-tool-import-dialog {
+  max-width: 560px;
+}
+
+#agy-console-modal .agy-console-tool-import-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#agy-console-modal .agy-console-tool-import-search {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-tool-import-list {
+  max-height: 280px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 0;
+}
+
+#agy-console-modal .agy-console-tool-import-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  cursor: pointer;
+}
+
+#agy-console-modal .agy-console-tool-import-info {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-tool-import-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+#agy-console-modal .agy-console-tool-import-name {
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
 }

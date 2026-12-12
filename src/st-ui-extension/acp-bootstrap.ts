@@ -24,6 +24,7 @@ import {
   normalizeAcpContextUsage,
   normalizeAcpPromptChunkedEvent,
   normalizeAcpTurnErrorEvent,
+  normalizeModelsUpdatedEvent,
   normalizeAcpUsageOverview,
   normalizeAcpUsageStats,
   normalizeEngineModeResponse,
@@ -48,11 +49,18 @@ import {
   type AcpSessionRefreshHint,
   type AcpUsageDashboardResponse,
   type AcpUsageOverview,
+  type AgyModelOption,
   type AgyModelsResponse,
   type HumanIntentRequest,
   type OfficialQuotaPool,
+  type AcpPromptLayersApiPayload,
   type OfficialQuotaSnapshot,
 } from './bridge-client.js';
+import {
+  getEnabledToolPrompts,
+  type PromptLayersScope,
+  type ToolPromptItem,
+} from '../shared/prompt-layers.js';
 import {
   ACP_CACHE_BADGE_ID,
   ACP_MODE_BADGE_ID,
@@ -79,6 +87,7 @@ import {
   formatQuotaResetText,
   type ConsoleModalClient,
   type ConsoleModalHandle,
+  type ConsoleTab,
 } from './console-modal.js';
 import {
   activateBridgeConnectionProfile,
@@ -1287,8 +1296,8 @@ export function mountAcpStatusBar(
   hooks: {
     onSelectModel?: (modelId: string) => void;
     onFreshSession?: () => void;
-    /** 打开「用量与控制台」弹窗（用量入口定位用量统计，控制台按钮定位控制中心）。 */
-    onOpenConsole?: (tab?: 'usage' | 'control') => void;
+    /** 打开「用量与控制台」弹窗（指定 tab 时直达对应页签；缺省时由控制台开关按上次页签记忆切换开合）。 */
+    onOpenConsole?: (tab?: ConsoleTab) => void;
     /** 打开「提示词查看器」（上下文悬停卡片末尾的入口）。 */
     onInspectPrompts?: (opts: { sessionId?: string; chatKey?: string }) => void;
     /** 人类手动点击状态栏额度胶囊时触发一次按需获取（绝不自动轮询）。 */
@@ -2466,12 +2475,12 @@ export function mountAcpStatusBar(
     hooks.onRefreshQuota?.();
   });
 
-  // 「控制台」开关：点击打开「控制中心」Tab。
+  // 「控制台」开关：已打开时直接关闭；未打开时按上次记忆页签打开（首次默认控制中心）。
   consoleToggleButton.addEventListener('click', (event: Event) => {
     event.preventDefault();
     event.stopPropagation();
     hidePopover();
-    hooks.onOpenConsole?.('control');
+    hooks.onOpenConsole?.();
   });
 
   freshSessionButton.addEventListener('click', () => hooks.onFreshSession?.());
@@ -2782,7 +2791,253 @@ export function readStChatIdentity(): {
   }
 }
 
+/** 后台刷新发现可用模型列表真正变化时弹出的非阻塞提示文案。 */
+export const ACP_MODELS_UPDATED_TOAST_TEXT = '模型列表已更新';
+
+/** 浏览器端模型列表本地缓存键（正常进入首帧 0ms 展示，随后由服务端与 SSE 静默更新）。 */
+export const ACP_MODELS_LOCAL_CACHE_KEY = 'agy_tavern_acp_models_cache_v1';
+
+/** 判断两份模型选项列表是否逐项一致（顺序、id、label 完全相同）。 */
+export function areAcpModelOptionListsEqual(
+  left: readonly AgyModelOption[] | null | undefined,
+  right: readonly AgyModelOption[] | null | undefined,
+): boolean {
+  if (!Array.isArray(left) || !Array.isArray(right)) return false;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i]!.id !== right[i]!.id || left[i]!.label !== right[i]!.label) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 读取浏览器 localStorage 中缓存的模型列表（缺失 / 损坏 / 无 localStorage 一律安全返回 null）。 */
+export function readAcpModelsLocalCache(): {
+  models: AgyModelOption[];
+  selectedModel: string;
+} | null {
+  try {
+    const storage = (globalThis as unknown as { localStorage?: Storage })?.localStorage;
+    if (!storage || typeof storage.getItem !== 'function') return null;
+    const raw = storage.getItem(ACP_MODELS_LOCAL_CACHE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const rec = parsed as Record<string, unknown>;
+    if (!Array.isArray(rec.models) || rec.models.length === 0) return null;
+    const models: AgyModelOption[] = [];
+    const seen = new Set<string>();
+    for (const item of rec.models) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const entry = item as Record<string, unknown>;
+      const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const label = typeof entry.label === 'string' && entry.label.trim() ? entry.label.trim() : id;
+      models.push({ id, label });
+    }
+    if (models.length === 0) return null;
+    const selectedModel =
+      typeof rec.selectedModel === 'string' ? rec.selectedModel.trim() : '';
+    return { models, selectedModel };
+  } catch {
+    return null;
+  }
+}
+
+/** 将最新可用模型列表写入浏览器 localStorage（失败静默忽略，绝不阻断主流程）。 */
+export function writeAcpModelsLocalCache(
+  models: readonly AgyModelOption[],
+  selectedModel: string,
+): void {
+  try {
+    const storage = (globalThis as unknown as { localStorage?: Storage })?.localStorage;
+    if (!storage || typeof storage.setItem !== 'function') return;
+    if (!Array.isArray(models) || models.length === 0) return;
+    storage.setItem(
+      ACP_MODELS_LOCAL_CACHE_KEY,
+      JSON.stringify({
+        version: 1,
+        models: models.map((item) => ({ id: item.id, label: item.label })),
+        selectedModel: String(selectedModel ?? '').trim(),
+        savedAt: Date.now(),
+      }),
+    );
+  } catch {
+    // 隐私模式或存储配额受限时静默忽略。
+  }
+}
+
 /** 只读采集当前活跃 OpenAI 预设摘要（仅 id / name / contentHash，绝不修改 ST 状态）。 */
+/** 纯 JS 双 32 位 FNV-1a 哈希（对宏展开后的精确正文去重，保留空白与换行）。 */
+export function hashToolPromptExpandedContent(content: string): string {
+  const text = typeof content === 'string' ? content : '';
+  const prime = 0x01000193;
+  let h1 = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    h1 ^= text.charCodeAt(i);
+    h1 = Math.imul(h1, prime) >>> 0;
+  }
+  let h2 = 0x9e3779b9;
+  for (let i = text.length - 1; i >= 0; i -= 1) {
+    h2 ^= text.charCodeAt(i);
+    h2 = Math.imul(h2, prime) >>> 0;
+  }
+  return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+}
+
+/** 临发包宏展开同步的内存状态（按会话缓存模板 + 哈希去重）。 */
+export interface ToolPromptMacroSyncState {
+  hydratedChatKey: string | null;
+  effectiveScope: PromptLayersScope;
+  effectiveChatKey: string;
+  enabledItems: ToolPromptItem[];
+  lastSyncedHashes: Map<string, string>;
+}
+
+/** 创建空的临发包宏同步状态。 */
+export function createToolPromptMacroSyncState(): ToolPromptMacroSyncState {
+  return {
+    hydratedChatKey: null,
+    effectiveScope: 'global',
+    effectiveChatKey: '',
+    enabledItems: [],
+    lastSyncedHashes: new Map<string, string>(),
+  };
+}
+
+/** 控制台加载 / 保存 / 切换覆盖后刷新本地工具提示词模板缓存。 */
+export function updateToolPromptMacroSyncCache(
+  state: ToolPromptMacroSyncState,
+  payload: AcpPromptLayersApiPayload | null | undefined,
+): void {
+  if (!payload || !payload.config) return;
+  const isChatOverride =
+    payload.scope === 'chat' &&
+    payload.hasOverride === true &&
+    typeof payload.chatKey === 'string' &&
+    payload.chatKey.trim().length > 0;
+  const nextScope: PromptLayersScope = isChatOverride ? 'chat' : 'global';
+  const nextChatKey = isChatOverride ? payload.chatKey!.trim() : '';
+  const nextEnabled = getEnabledToolPrompts(payload.config.toolPrompts);
+
+  // 保存或切换后，重置本作用域哈希缓存中已变化/不存在的条目，确保下次发消息能重新核对。
+  const scopePrefix = nextScope === 'chat' ? 'chat:' + nextChatKey + ':' : 'global:';
+  for (const key of Array.from(state.lastSyncedHashes.keys())) {
+    if (key.startsWith(scopePrefix)) {
+      state.lastSyncedHashes.delete(key);
+    }
+  }
+  state.hydratedChatKey =
+    payload.scope === 'chat' && typeof payload.chatKey === 'string'
+      ? payload.chatKey.trim()
+      : '';
+  state.effectiveScope = nextScope;
+  state.effectiveChatKey = nextChatKey;
+  state.enabledItems = nextEnabled.map((item) => ({ ...item }));
+}
+
+/** 读取酒馆原生的 `substituteParams` 宏展开函数（只读，缺失时返回 undefined）。 */
+function readStSubstituteParams(): ((text: string) => string) | undefined {
+  try {
+    const ctx = (globalThis as unknown as { SillyTavern?: { getContext?: () => any } })
+      ?.SillyTavern?.getContext?.();
+    if (typeof ctx?.substituteParams === 'function') {
+      return (text: string) => String(ctx.substituteParams(text) ?? '');
+    }
+  } catch {
+    // 静默降级。
+  }
+  return undefined;
+}
+
+/**
+ * 在 `CHAT_COMPLETION_SETTINGS_READY` 中按需展开工具提示词宏并哈希去重同步到服务端。
+ *
+ * 红线：
+ * - 无启用条目时 0 网络请求；
+ * - 展开结果哈希未变时 0 网络请求、0 磁盘写入；
+ * - 任何失败一律静默降级，绝不阻塞正常发言，绝不输出提示词正文。
+ */
+export async function syncToolPromptsBeforeSend(options: {
+  chatKey: string;
+  client: Pick<BridgeClient, 'fetchPromptLayers' | 'syncAcpToolPrompts'>;
+  substituteParams?: (text: string) => string;
+  state: ToolPromptMacroSyncState;
+}): Promise<{ syncedCount: number; skipped: boolean }> {
+  const { client, state } = options;
+  const chatKey = typeof options.chatKey === 'string' ? options.chatKey.trim() : '';
+  try {
+    if (state.hydratedChatKey !== chatKey) {
+      const payload = await client.fetchPromptLayers(
+        chatKey ? { scope: 'chat', chatKey } : undefined,
+      );
+      const isChatOverride =
+        payload.scope === 'chat' &&
+        payload.hasOverride === true &&
+        typeof payload.chatKey === 'string' &&
+        payload.chatKey.trim().length > 0;
+      state.hydratedChatKey = chatKey;
+      state.effectiveScope = isChatOverride ? 'chat' : 'global';
+      state.effectiveChatKey = isChatOverride ? payload.chatKey!.trim() : '';
+      state.enabledItems = getEnabledToolPrompts(payload.config.toolPrompts).map((item) => ({
+        ...item,
+      }));
+    }
+
+    if (state.enabledItems.length === 0) {
+      return { syncedCount: 0, skipped: true };
+    }
+
+    const scopePrefix =
+      state.effectiveScope === 'chat' && state.effectiveChatKey
+        ? 'chat:' + state.effectiveChatKey + ':'
+        : 'global:';
+
+    const changedItems: Array<{ id: string; content: string }> = [];
+    const pendingHashes: Array<[string, string]> = [];
+
+    for (const item of state.enabledItems) {
+      let expanded = item.content;
+      if (typeof options.substituteParams === 'function') {
+        try {
+          expanded = options.substituteParams(item.content);
+        } catch {
+          expanded = item.content;
+        }
+      }
+      if (typeof expanded !== 'string' || expanded.trim().length === 0) {
+        expanded = item.content;
+      }
+      const hashKey = scopePrefix + item.id;
+      const nextHash = hashToolPromptExpandedContent(expanded);
+      if (state.lastSyncedHashes.get(hashKey) === nextHash) {
+        continue;
+      }
+      changedItems.push({ id: item.id, content: expanded });
+      pendingHashes.push([hashKey, nextHash]);
+    }
+
+    if (changedItems.length === 0) {
+      return { syncedCount: 0, skipped: true };
+    }
+
+    await client.syncAcpToolPrompts({
+      scope: state.effectiveScope,
+      ...(state.effectiveChatKey ? { chatKey: state.effectiveChatKey } : {}),
+      items: changedItems,
+    });
+
+    for (const [hashKey, nextHash] of pendingHashes) {
+      state.lastSyncedHashes.set(hashKey, nextHash);
+    }
+    return { syncedCount: changedItems.length, skipped: false };
+  } catch {
+    return { syncedCount: 0, skipped: true };
+  }
+}
+
 function readStPresetSnapshot(): HumanIntentRequest['presetSnapshot'] {
   try {
     const ctx = (globalThis as unknown as { SillyTavern?: { getContext?: () => any } })
@@ -3236,6 +3491,7 @@ export async function bootAcpMode(
    * 「查看提示词 ›」等）打开查看器时恒为 null，关闭时绝不误开控制台。
    */
   let restoreConsoleTabOnInspectorClose: 'usage' | 'details' | 'control' | null = null;
+  const toolPromptSyncState = createToolPromptMacroSyncState();
   if (doc) {
     // 「提示词查看器」：两处入口（上下文悬停卡片 / 调用明细行）共用一个实例。
     promptInspector = createPromptInspectorModal({
@@ -3254,6 +3510,9 @@ export async function bootAcpMode(
     consoleModal = createConsoleModal({
       document: doc,
       client: client as unknown as ConsoleModalClient,
+      onPromptLayersUpdated: (payload) => {
+        updateToolPromptMacroSyncCache(toolPromptSyncState, payload);
+      },
       toast,
       // Batch 2·5：⚡ 立刻保活的依赖注入。
       //
@@ -3305,15 +3564,18 @@ export async function bootAcpMode(
         void onFreshSessionClick();
       },
       onOpenConsole: (tab) => {
-        // 外部状态栏的「控制台」入口默认定位到控制中心 Tab；
-        // 上下文胶囊则定位到用量统计 Tab。
+        // 外部状态栏的「控制台」入口（tab 缺省）：已打开直接关闭，未打开恢复上次记忆 Tab（首次默认控制中心）；
+        // 上下文 / 缓存胶囊等显式指定 tab 的入口仍直达对应 Tab。
         if (!consoleModal) return;
-        const target = tab === 'usage' ? 'usage' : 'control';
-        if (consoleModal.isOpen() && consoleModal.getActiveTab() === target) {
-          consoleModal.close();
+        if (tab) {
+          if (consoleModal.isOpen() && consoleModal.getActiveTab() === tab) {
+            consoleModal.close();
+            return;
+          }
+          consoleModal.open(tab);
           return;
         }
-        consoleModal.open(target);
+        consoleModal.toggle();
       },
       onRefreshQuota: () => {
         void onRefreshOfficialQuota();
@@ -3419,8 +3681,8 @@ export async function bootAcpMode(
           return true;
         },
         onOpenConsole: () => {
-          // 暂停 / 收起 / 状态栏被隐藏时同样可用：这里是排查日志的唯一入口。
-          consoleModal?.open('control');
+          // 暂停 / 收起 / 状态栏被隐藏时同样可用：这里是排查日志的唯一入口，沿用上次记忆页签。
+          consoleModal?.open();
         },
         onPrepareUninstall: async () => {
           const restored = await restoreOriginalApi();
@@ -3755,6 +4017,15 @@ export async function bootAcpMode(
         ...(isContinue ? { isContinue: true } : {}),
         ...(presetSnapshot ? { presetSnapshot } : {}),
       };
+
+      // 4b) 按需工具提示词临发包宏展开同步（哈希未变时 0 请求；失败静默降级绝不阻塞）。
+      await syncToolPromptsBeforeSend({
+        chatKey,
+        client,
+        substituteParams: readStSubstituteParams(),
+        state: toolPromptSyncState,
+      });
+      if (disposed) return;
 
       // 5) 现场签发（票据明文只在此处短暂存在，绝不打印）。
       const resp = await client.postHumanIntent(payload);
@@ -4158,6 +4429,19 @@ export async function bootAcpMode(
     toast(detail);
     consoleModal?.refreshLogsIfVisible();
   });
+  /**
+   * SSE `MODELS_UPDATED`：后台静默刷新发现模型列表真正变化时实时更新下拉框并轻提示。
+   *
+   * 若列表内容与当前展示完全一致则静默不打扰；确有增删改时刷新下拉框并弹出短暂提示。
+   */
+  const offModelsUpdated = client.on('MODELS_UPDATED', (payload: unknown) => {
+    if (disposed) return;
+    const event = normalizeModelsUpdatedEvent(payload);
+    if (event.models.length === 0) return;
+    applyFetchedModels(event.models, event.selectedModel || displayedSelectedModel, {
+      notifyIfChanged: true,
+    });
+  });
   disposers.push(
     offHello,
     offStatus,
@@ -4165,6 +4449,7 @@ export async function bootAcpMode(
     offEngineMode,
     offTurnError,
     offPromptChunked,
+    offModelsUpdated,
     offSseOpen,
     offSseError,
   );
@@ -4340,21 +4625,53 @@ export async function bootAcpMode(
     });
   }
 
+  let displayedModels: AgyModelOption[] = [];
+  let displayedSelectedModel = '';
+
+  function applyFetchedModels(
+    models: AgyModelOption[],
+    selectedModel: string,
+    opts: { notifyIfChanged: boolean },
+  ): void {
+    const nextSelected = String(selectedModel ?? '').trim() || displayedSelectedModel;
+    const hadDisplayed = displayedModels.length > 0;
+    const changed = hadDisplayed && !areAcpModelOptionListsEqual(displayedModels, models);
+    displayedModels = models.map((item) => ({ id: item.id, label: item.label }));
+    displayedSelectedModel = nextSelected;
+    writeAcpModelsLocalCache(displayedModels, nextSelected);
+    statusBar?.setModelOptions(displayedModels, nextSelected);
+    if (opts.notifyIfChanged && changed) {
+      toast(ACP_MODELS_UPDATED_TOAST_TEXT);
+    }
+  }
+
   async function refreshModels(): Promise<void> {
+    // 正常进入且尚未拿到本次响应前：若浏览器本地有上次缓存，先立即渲染供用户正常查看与选型。
+    if (displayedModels.length === 0) {
+      const localCached = readAcpModelsLocalCache();
+      if (localCached && localCached.models.length > 0) {
+        displayedModels = localCached.models.map((item) => ({ id: item.id, label: item.label }));
+        displayedSelectedModel = localCached.selectedModel;
+        statusBar?.setModelOptions(displayedModels, displayedSelectedModel);
+      }
+    }
     let res: AgyModelsResponse;
     try {
       res = await client.listModels();
     } catch {
-      // 极端情况下 client 自身抛错：同样必须退出加载态。
-      if (!disposed) statusBar?.setModelUnavailable?.({});
+      // 极端情况下 client 自身抛错：无缓存时退出加载态；已有缓存时保留可用列表。
+      if (!disposed && displayedModels.length === 0) {
+        statusBar?.setModelUnavailable?.({});
+      }
       return;
     }
     if (disposed) return;
     const models = res?.models ?? [];
     if (res?.available === true && models.length > 0) {
-      statusBar?.setModelOptions(models, res?.selectedModel ?? '');
+      applyFetchedModels(models, res?.selectedModel ?? '', { notifyIfChanged: true });
       return;
     }
+    displayedModels = [];
     statusBar?.setModelUnavailable?.({
       selectedModel: res?.selectedModel ?? '',
       reason: res?.error ?? '',

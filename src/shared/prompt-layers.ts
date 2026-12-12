@@ -26,6 +26,39 @@ export const TAIL_INTERVAL_MAX = 50;
 /** 尾部提醒「隔 N 轮」默认值。 */
 export const TAIL_INTERVAL_DEFAULT = 5;
 
+/** 单条按需工具提示词 UTF-8 字节预警阈值（为 read_file 46,080 B 硬截断留足余量）。 */
+export const TOOL_PROMPT_WARN_MAX_BYTES = 42_000;
+
+/** 单条按需工具提示词行数预警阈值（为 read_file 800 行硬截断留足余量）。 */
+export const TOOL_PROMPT_WARN_MAX_LINES = 720;
+
+/** `AGENTS.md` 尾部静态工具目录的固定注释标记。 */
+export const TOOL_PROMPT_CATALOG_MARKER = '<!-- tool-prompt-library -->';
+
+/** 原生 Skill 目录前缀（仅管理本前缀目录，绝不碰用户自建 skill）。 */
+export const TOOL_PROMPT_NATIVE_SKILL_PREFIX = 'agy-tp-';
+
+/** 原生 Skill / SKILL.md 封装使用的标准文件名。 */
+export const TOOL_PROMPT_SKILL_FILE_NAME = 'SKILL.md';
+
+/** 前端无真实宿主机绝对路径时的确定性目录路径占位前缀（用于字节数估算与无参校验）。 */
+export const DEFAULT_TOOL_PROMPT_CATALOG_SCOPE_DIR = '/acp-workspace/prompt-library/global';
+
+/**
+ * 按需工具提示词的暴露模式（代价与遵从度逐级递增）：
+ * - `'standard'`（默认，方案 A）：`AGENTS.md` 静态目录 + `prompt-library/<scope>/<id>.md`
+ * - `'skill_format'`（方案 B）：`AGENTS.md` 静态目录 + `prompt-library/<scope>/<id>/SKILL.md`（带标准 YAML 头）
+ * - `'native_skill'`（方案 C）：写入 `.agents/skills/agy-tp-<id>/SKILL.md`，由宿主原生 `<skills>` 发现，不占 `AGENTS.md` 额度
+ */
+export type ToolPromptExposureMode = 'standard' | 'skill_format' | 'native_skill';
+
+/**
+ * 工具提示词的读取策略：
+ * - `'always'`（默认）：强制读取（会话首次未读时必须先调用 `read_file` 读完全文，已读不重读）；
+ * - `'on_demand'`：按需读取（仅在当前剧情或回复任务相关时调用 `read_file` 读取）。
+ */
+export type ToolPromptReadPolicy = 'always' | 'on_demand';
+
 /* ------------------------------------------------------------------ *
  * 核心类型（与实施方案第二节逐字段对齐）
  * ------------------------------------------------------------------ */
@@ -39,6 +72,66 @@ export interface PromptLayerItem {
   name: string;
   content: string;
   enabled: boolean;
+}
+
+/** 单条按需工具提示词的来源类型。 */
+export type ToolPromptSourceKind = 'custom' | 'active_preset' | 'preset_json';
+
+/** 单条按需工具提示词的来源元数据（仅用于 UI 展示与去重识别）。 */
+export interface ToolPromptSourceMeta {
+  kind: ToolPromptSourceKind;
+  presetName?: string;
+  presetIdentifier?: string;
+}
+
+/** 单条按需工具提示词（持久化保存原始模板正文）。 */
+export interface ToolPromptItem {
+  /** 稳定安全 ID（仅 `[a-zA-Z0-9_-]`，同步落盘文件名 `<id>.md`）。 */
+  id: string;
+  /** 条目标题（用于列表展示与 AGENTS.md 目录）。 */
+  name: string;
+  /** 触发说明 / 简介（告知模型何时调用 read_file 读取；空时回退按标题判断）。 */
+  description: string;
+  /** 原始提示词模板正文（不因前端宏展开而被覆写）。 */
+  content: string;
+  /** 是否启用（关闭时从工作区物理移除对应 .md 文件且不进入 AGENTS.md 目录）。 */
+  enabled: boolean;
+  /** 来源元数据（可选，仅用于 UI 展示与去重识别）。 */
+  source?: ToolPromptSourceMeta;
+}
+
+/** 单条工具提示词体积与截断预警度量。 */
+export interface ToolPromptTextMetrics {
+  bytes: number;
+  lines: number;
+  exceedsBytes: boolean;
+  exceedsLines: boolean;
+  exceedsWarning: boolean;
+}
+
+/** 编译 / 校验工具目录时的可选路径上下文。 */
+export interface ToolPromptCompileOptions {
+  /** 当前作用域落盘目录绝对路径（如 `<workspaceDir>/prompt-library/global`）。 */
+  scopeDir?: string;
+}
+
+/** 前端临发包宏展开同步单条目载荷。 */
+export interface ToolPromptSyncItem {
+  id: string;
+  content: string;
+}
+
+/** `POST /ui/acp/prompt-layers/tool-prompts/sync` 请求体。 */
+export interface ToolPromptSyncRequest {
+  scope?: PromptLayersScope;
+  chatKey?: string;
+  items: ToolPromptSyncItem[];
+}
+
+/** `POST /ui/acp/prompt-layers/tool-prompts/sync` 响应体。 */
+export interface ToolPromptSyncResponse {
+  ok: boolean;
+  updatedCount: number;
 }
 
 /** 尾部引用来源分区。 */
@@ -89,6 +182,16 @@ export interface AcpPromptLayersConfig {
     systemPrompt: RawPassthroughBlock | null;
     tail: RawPassthroughBlock | null;
   };
+  /** 第 4 区：按需工具提示词（read_file 只读白名单，持久化保存原始模板正文）。 */
+  toolPrompts?: ToolPromptItem[];
+  /**
+   * 第 4 区暴露模式（缺省或 `'standard'` 为默认方案 A；仅非默认值时持久化，保持旧配置向后兼容）。
+   */
+  toolPromptMode?: ToolPromptExposureMode;
+  /**
+   * 第 4 区读取策略（缺省或 `'always'` 为默认强制必读；仅 `'on_demand'` 时持久化，保持旧配置向后兼容）。
+   */
+  toolPromptReadPolicy?: ToolPromptReadPolicy;
 }
 
 /** 编译后三区体积统计（供前端进度条 / 服务端硬校验共享）。 */
@@ -97,6 +200,10 @@ export interface AcpPromptLayersCompiledInfo {
   systemPromptBytes: number;
   tailBytes: number;
   agentsMaxBytes: number;
+  /** 仅当存在 >= 1 条已启用工具提示词时出现：纯静态目录占用的 UTF-8 字节数。 */
+  toolPromptCatalogBytes?: number;
+  /** 仅当存在 >= 1 条已启用工具提示词时出现：已启用且非空的工具提示词条目数。 */
+  enabledToolPromptsCount?: number;
 }
 
 /** 提示词编排作用域：全局默认 / 单个酒馆对话。 */
@@ -152,6 +259,8 @@ export interface AcpPromptLayersApiPayload {
   activeChatKey?: string;
   /** 下拉菜单候选会话列表（当前对话置顶 → 已定制 → 其余历史对话）。 */
   chatScopes?: AcpPromptLayersChatScopeOption[];
+  /** 当前作用域工具提示词落盘目录绝对路径（可选，供前端精确估算 AGENTS.md 目录字节）。 */
+  promptLibraryScopeDir?: string;
 }
 
 /** 保存提示词编排配置的请求体。 */
@@ -381,8 +490,270 @@ export function compileStructuredSections(config: AcpPromptLayersConfig): Prompt
   };
 }
 
-/** 读取实际生效的三区文本：存在 Raw 直通块时原样返回其 `raw`。 */
-export function getEffectiveCompiled(config: AcpPromptLayersConfig): PromptLayersCompiledSections {
+/* ------------------------------------------------------------------ *
+ * 第 4 区：按需工具提示词（read_file）纯函数
+ * ------------------------------------------------------------------ */
+
+const TOOL_PROMPT_SAFE_ID_MAX_LEN = 80;
+
+function isToolPromptSourceKind(value: unknown): value is ToolPromptSourceKind {
+  return value === 'custom' || value === 'active_preset' || value === 'preset_json';
+}
+
+/** 归一化按需工具提示词暴露模式（缺省/非法一律回落 `'standard'`）。 */
+export function resolveToolPromptMode(value: unknown): ToolPromptExposureMode {
+  if (value === 'skill_format' || value === 'native_skill') return value;
+  return 'standard';
+}
+
+/** 归一化工具提示词读取策略（仅 `'on_demand'` 返回按需读取，其余含缺省/非法值一律返回 `'always'` 默认强制读取）。 */
+export function resolveToolPromptReadPolicy(raw: unknown): ToolPromptReadPolicy {
+  return raw === 'on_demand' ? 'on_demand' : 'always';
+}
+
+/**
+ * 清洗单条工具提示词的安全 ID：仅允许 `[a-zA-Z0-9_-]`，并在 `used` 集合内去重。
+ */
+export function sanitizeToolPromptId(
+  rawId: unknown,
+  index = 0,
+  used?: Set<string>,
+): string {
+  const cleaned = readString(rawId)
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, TOOL_PROMPT_SAFE_ID_MAX_LEN);
+  const base = cleaned || `tp-${String(index + 1)}`;
+  if (!used) return base;
+  let candidate = base;
+  let suffix = 1;
+  while (used.has(candidate)) {
+    const tail = `-${String(suffix)}`;
+    candidate = base.slice(0, Math.max(1, TOOL_PROMPT_SAFE_ID_MAX_LEN - tail.length)) + tail;
+    suffix += 1;
+  }
+  used.add(candidate);
+  return candidate;
+}
+
+/** 度量单条工具提示词正文的 UTF-8 字节数、行数及截断预警状态。 */
+export function measureToolPromptText(content: string): ToolPromptTextMetrics {
+  const text = readString(content);
+  const bytes = utf8ByteLength(text);
+  const lines = text.length === 0 ? 0 : text.split(/\r\n|\r|\n/).length;
+  const exceedsBytes = bytes > TOOL_PROMPT_WARN_MAX_BYTES;
+  const exceedsLines = lines > TOOL_PROMPT_WARN_MAX_LINES;
+  return {
+    bytes,
+    lines,
+    exceedsBytes,
+    exceedsLines,
+    exceedsWarning: exceedsBytes || exceedsLines,
+  };
+}
+
+function normalizeToolPromptSource(raw: unknown): ToolPromptSourceMeta | undefined {
+  const record = asRecord(raw);
+  if (!record || !isToolPromptSourceKind(record.kind)) return undefined;
+  const presetName = readString(record.presetName).trim().slice(0, 120);
+  const presetIdentifier = readString(record.presetIdentifier).trim().slice(0, 120);
+  return {
+    kind: record.kind,
+    ...(presetName ? { presetName } : {}),
+    ...(presetIdentifier ? { presetIdentifier } : {}),
+  };
+}
+
+/** 规范化按需工具提示词列表：文件名安全 ID 清洗 + 去重 + 过滤全空条目。 */
+export function normalizeToolPromptItems(input: unknown): ToolPromptItem[] {
+  const result: ToolPromptItem[] = [];
+  const usedIds = new Set<string>();
+  for (const raw of readArray(input)) {
+    const record = asRecord(raw);
+    if (!record) continue;
+    const name = readString(record.name);
+    const description = readString(record.description);
+    const content = readString(record.content);
+    if (!name.trim() && !content.trim()) continue;
+    const enabled = typeof record.enabled === 'boolean' ? record.enabled : true;
+    const id = sanitizeToolPromptId(record.id, result.length, usedIds);
+    const source = normalizeToolPromptSource(record.source);
+    result.push({
+      id,
+      name,
+      description,
+      content,
+      enabled,
+      ...(source ? { source } : {}),
+    });
+  }
+  return result;
+}
+
+/** 筛选当前已启用且正文非空的工具提示词条目。 */
+export function getEnabledToolPrompts(items: ToolPromptItem[] | undefined): ToolPromptItem[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const enabled: ToolPromptItem[] = [];
+  for (const item of items) {
+    if (!item || item.enabled !== true) continue;
+    if (readString(item.content).trim().length === 0) continue;
+    enabled.push(item);
+  }
+  return enabled;
+}
+
+/** 跨平台纯字符串拼接目录与多段路径（零 node:path 依赖）。 */
+function joinScopeDirPath(scopeDir: string, ...segments: string[]): string {
+  const raw = readString(scopeDir).trim() || DEFAULT_TOOL_PROMPT_CATALOG_SCOPE_DIR;
+  const useBackslash = raw.includes('\\') && !raw.includes('/');
+  const sep = useBackslash ? '\\' : '/';
+  const trimmed = raw.replace(/[\\/]+$/, '');
+  const cleanSegments = segments.filter((seg) => seg.length > 0);
+  if (cleanSegments.length === 0) return trimmed;
+  return trimmed + sep + cleanSegments.join(sep);
+}
+
+function collapseCatalogInline(text: string): string {
+  return readString(text).replace(/\r\n?|\n/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * 将单条按需工具提示词封装为确定性的标准 `SKILL.md` 文档（带 YAML frontmatter）。
+ *
+ * 100% 静态：绝不写入时间戳、版本号或哈希，保证前缀/文件稳定。
+ */
+export function formatToolPromptSkillDocument(
+  item: { id: string; name?: string; description?: string; content: string },
+  options?: { skillNamePrefix?: string; readPolicy?: ToolPromptReadPolicy },
+): string {
+  const safeId = sanitizeToolPromptId(item.id);
+  const prefix = typeof options?.skillNamePrefix === 'string' ? options.skillNamePrefix : '';
+  const skillName = prefix + safeId;
+  const title = collapseCatalogInline(item.name ?? '') || safeId;
+  const desc = collapseCatalogInline(item.description ?? '');
+  const resolvedPolicy = resolveToolPromptReadPolicy(options?.readPolicy);
+  const description =
+    resolvedPolicy === 'always'
+      ? desc
+        ? `${title}：【必读】${desc}`
+        : `${title}：【必读】若当前会话尚未读取本 SKILL.md，开始回复或创作前必须先调用 read_file 读取全文并严格遵循。`
+      : desc
+        ? `${title}：${desc}`
+        : `${title}：当当前剧情或回复任务与本规范相关时，请先读取并严格遵循本 SKILL.md。`;
+  const body = readString(item.content).replace(/\r\n?/g, '\n').trim();
+  return [
+    '---',
+    `name: ${JSON.stringify(skillName)}`,
+    `description: ${JSON.stringify(description)}`,
+    '---',
+    '',
+    body,
+    '',
+  ].join('\n');
+}
+
+/**
+ * 编译 `AGENTS.md` 尾部纯静态工具目录 / 授权声明（确定性输出，绝不含版本号/哈希/时间戳/计数）。
+ *
+ * - 启用条目为 0 时返回空串，确保 `AGENTS.md` 与既有版本逐字节一致；
+ * - `native_skill`（方案 C）不列任何条目目录（由宿主原生 `.agents/skills/` 发现），
+ *   仅输出一段固定长度的纯静态只读例外授权（恒定字节、不随条目数增长），
+ *   防止 `systemPrompt` 的禁工具护栏与原生 `<skills>` 冲突导致拒读或思考卡顿。
+ */
+export function compileToolPromptCatalog(
+  items: ToolPromptItem[] | undefined,
+  scopeDir?: string,
+  mode?: ToolPromptExposureMode,
+  readPolicy?: ToolPromptReadPolicy,
+): string {
+  const enabled = getEnabledToolPrompts(items);
+  if (enabled.length === 0) return '';
+  const resolvedMode = resolveToolPromptMode(mode);
+  const resolvedPolicy = resolveToolPromptReadPolicy(readPolicy);
+  if (resolvedMode === 'native_skill') {
+    if (resolvedPolicy === 'always') {
+      return [
+        TOOL_PROMPT_CATALOG_MARKER,
+        '## 必读只读 Skill 例外',
+        '',
+        '说明：本会话仍严格禁止调用写入、编辑、终端、网络及其他一切外部工具；**唯一例外**是本会话已加载的 `agy-tp-*` 只读 Skill。**强制执行要求**：若当前会话上下文中尚未读取全部已加载的 `agy-tp-*` Skill 的 `SKILL.md`，**必须在输出任何正文之前**先调用 `read_file` 读取全部对应 `SKILL.md`（可一次性并行读取多条），读完后再直接按规范输出叙事正文；同一会话内已读取过的无需重复读取，不要在回复中提及文件或工具调用过程。',
+      ].join('\n');
+    }
+    return [
+      TOOL_PROMPT_CATALOG_MARKER,
+      '## 按需只读 Skill 例外',
+      '',
+      '说明：本会话仍严格禁止调用写入、编辑、终端、网络及其他一切外部工具；**唯一例外**是当当前剧情或回复任务与已加载的只读 Skill 相关时，允许调用 `read_file` 读取对应 `SKILL.md`（可按需一次性并行读取多条，读取后直接输出叙事正文，不要在回复中提及文件或工具调用过程）。',
+    ].join('\n');
+  }
+  const baseDir =
+    typeof scopeDir === 'string' && scopeDir.trim().length > 0
+      ? scopeDir.trim()
+      : DEFAULT_TOOL_PROMPT_CATALOG_SCOPE_DIR;
+  const usedIds = new Set<string>();
+  const lines: string[] =
+    resolvedPolicy === 'always'
+      ? [
+          TOOL_PROMPT_CATALOG_MARKER,
+          '## 必读创作规范（只读工具例外）',
+          '',
+          '说明：本会话仍严格禁止调用写入、编辑、终端、网络及其他一切外部工具；**唯一例外**是下方列出的必读只读规范文件。**强制执行要求**：若当前会话上下文中尚未读取下方全部文件，**必须在输出任何正文之前**先调用 `read_file` 读取下方列出的全部绝对路径（可一次性并行读取多条），读完后再直接按规范输出叙事正文；同一会话内已读取过的文件无需重复读取，不要在回复中提及文件或工具调用过程：',
+          '',
+        ]
+      : [
+          TOOL_PROMPT_CATALOG_MARKER,
+          '## 按需参考提示词（只读工具例外）',
+          '',
+          '说明：本会话仍严格禁止调用写入、编辑、终端、网络及其他一切外部工具；**唯一例外**是当当前剧情或回复任务明确需要下方某条参考规则/资料时，允许调用 `read_file` 读取下方列出的只读文件绝对路径（可按需一次性并行读取多条，读取后直接输出叙事正文，不要在回复中提及文件或工具调用过程）：',
+          '',
+        ];
+  for (let i = 0; i < enabled.length; i += 1) {
+    const item = enabled[i]!;
+    const safeId = sanitizeToolPromptId(item.id, i, usedIds);
+    const title = collapseCatalogInline(item.name) || safeId;
+    const desc = collapseCatalogInline(item.description);
+    const absPath =
+      resolvedMode === 'skill_format'
+        ? joinScopeDirPath(baseDir, safeId, TOOL_PROMPT_SKILL_FILE_NAME)
+        : joinScopeDirPath(baseDir, safeId + '.md');
+    const metaPart =
+      resolvedPolicy === 'always'
+        ? desc
+          ? `说明：${desc}`
+          : '必读规范'
+        : desc
+          ? `触发条件：${desc}`
+          : '触发条件：按标题判断';
+    lines.push(`- **${title}**（${metaPart}）→ \`${absPath}\``);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * 将生效 `AGENTS.md` 文本与纯静态工具目录拼接。
+ *
+ * 启用条目为 0 时原样返回 `agentsText`（逐字节不变）。
+ */
+export function compileAgentsWithToolCatalog(
+  agentsText: string,
+  toolPrompts: ToolPromptItem[] | undefined,
+  scopeDir?: string,
+  mode?: ToolPromptExposureMode,
+  readPolicy?: ToolPromptReadPolicy,
+): string {
+  const base = readString(agentsText);
+  const catalog = compileToolPromptCatalog(toolPrompts, scopeDir, mode, readPolicy);
+  if (!catalog) return base;
+  if (base.trim().length === 0) return catalog;
+  return base.replace(/\s+$/, '') + '\n\n' + catalog;
+}
+
+/** 读取实际生效的三区文本：存在 Raw 直通块时原样返回其 `raw`；有启用工具条目时按暴露模式与读取策略自动拼接静态目录。 */
+export function getEffectiveCompiled(
+  config: AcpPromptLayersConfig,
+  options?: ToolPromptCompileOptions,
+): PromptLayersCompiledSections {
   const structured = compileStructuredSections(config);
   const rawPassthrough = config?.rawPassthrough;
   const result: PromptLayersCompiledSections = { ...structured };
@@ -392,18 +763,41 @@ export function getEffectiveCompiled(config: AcpPromptLayersConfig): PromptLayer
       result[section] = block.raw;
     }
   }
+  result.agents = compileAgentsWithToolCatalog(
+    result.agents,
+    config?.toolPrompts,
+    options?.scopeDir,
+    config?.toolPromptMode,
+    config?.toolPromptReadPolicy,
+  );
   return result;
 }
 
-/** 三区生效体积统计。 */
-export function getCompiledStats(config: AcpPromptLayersConfig): AcpPromptLayersCompiledInfo {
-  const compiled = getEffectiveCompiled(config);
-  return {
+/** 三区生效体积统计（`agentsBytes` 已含静态工具目录字节数）。 */
+export function getCompiledStats(
+  config: AcpPromptLayersConfig,
+  options?: ToolPromptCompileOptions,
+): AcpPromptLayersCompiledInfo {
+  const compiled = getEffectiveCompiled(config, options);
+  const enabledTools = getEnabledToolPrompts(config?.toolPrompts);
+  const stats: AcpPromptLayersCompiledInfo = {
     agentsBytes: utf8ByteLength(compiled.agents),
     systemPromptBytes: utf8ByteLength(compiled.systemPrompt),
     tailBytes: utf8ByteLength(compiled.tail),
     agentsMaxBytes: AGENTS_MD_MAX_BYTES,
   };
+  if (enabledTools.length > 0) {
+    stats.toolPromptCatalogBytes = utf8ByteLength(
+      compileToolPromptCatalog(
+        enabledTools,
+        options?.scopeDir,
+        config?.toolPromptMode,
+        config?.toolPromptReadPolicy,
+      ),
+    );
+    stats.enabledToolPromptsCount = enabledTools.length;
+  }
+  return stats;
 }
 
 /* ------------------------------------------------------------------ *
@@ -428,6 +822,7 @@ export function createEmptyPromptLayersConfig(): AcpPromptLayersConfig {
       systemPrompt: null,
       tail: null,
     },
+    toolPrompts: [],
   };
 }
 
@@ -544,6 +939,9 @@ export function normalizePromptLayersConfig(input: unknown): AcpPromptLayersConf
   const ownItems = normalizeItems(tail?.ownItems, 'tl', new Set<string>());
 
   const rawPassthrough = asRecord(record?.rawPassthrough);
+  const toolPrompts = normalizeToolPromptItems(record?.toolPrompts);
+  const toolPromptMode = resolveToolPromptMode(record?.toolPromptMode);
+  const toolPromptReadPolicy = resolveToolPromptReadPolicy(record?.toolPromptReadPolicy);
   return {
     version: 1,
     agents,
@@ -560,6 +958,9 @@ export function normalizePromptLayersConfig(input: unknown): AcpPromptLayersConf
       systemPrompt: normalizeRawPassthroughBlock(rawPassthrough?.systemPrompt),
       tail: normalizeRawPassthroughBlock(rawPassthrough?.tail),
     },
+    toolPrompts,
+    ...(toolPromptMode !== 'standard' ? { toolPromptMode } : {}),
+    ...(toolPromptReadPolicy !== 'always' ? { toolPromptReadPolicy } : {}),
   };
 }
 
@@ -610,6 +1011,13 @@ export function pruneDanglingTailRefs(config: AcpPromptLayersConfig): AcpPromptL
         : null,
       tail: config?.rawPassthrough?.tail ? { ...config.rawPassthrough.tail } : null,
     },
+    toolPrompts: normalizeToolPromptItems(config?.toolPrompts),
+    ...(resolveToolPromptMode(config?.toolPromptMode) !== 'standard'
+      ? { toolPromptMode: resolveToolPromptMode(config?.toolPromptMode) }
+      : {}),
+    ...(resolveToolPromptReadPolicy(config?.toolPromptReadPolicy) !== 'always'
+      ? { toolPromptReadPolicy: resolveToolPromptReadPolicy(config?.toolPromptReadPolicy) }
+      : {}),
   };
 }
 
@@ -666,16 +1074,48 @@ function isStructurallyValidConfig(config: unknown): config is AcpPromptLayersCo
       return false;
     }
   }
+  if (record.toolPrompts !== undefined) {
+    if (!Array.isArray(record.toolPrompts)) return false;
+    for (const item of record.toolPrompts) {
+      const tp = asRecord(item);
+      if (
+        !tp ||
+        typeof tp.id !== 'string' ||
+        typeof tp.name !== 'string' ||
+        typeof tp.description !== 'string' ||
+        typeof tp.content !== 'string' ||
+        typeof tp.enabled !== 'boolean'
+      ) {
+        return false;
+      }
+    }
+  }
+  if (
+    record.toolPromptMode !== undefined &&
+    record.toolPromptMode !== 'standard' &&
+    record.toolPromptMode !== 'skill_format' &&
+    record.toolPromptMode !== 'native_skill'
+  ) {
+    return false;
+  }
+  if (
+    record.toolPromptReadPolicy !== undefined &&
+    record.toolPromptReadPolicy !== 'always' &&
+    record.toolPromptReadPolicy !== 'on_demand'
+  ) {
+    return false;
+  }
   return true;
 }
 
 /**
- * 校验 `AGENTS.md` 生效 UTF-8 体积是否 <= 24,000 B。
+ * 校验 `AGENTS.md` 生效 UTF-8 体积是否 <= 24,000 B（含静态工具目录）。
  *
  * 错误消息只包含字节数与上限，严禁包含任何提示词正文。
  */
 export function validatePromptLayersConfig(
   config: AcpPromptLayersConfig,
+  options?: ToolPromptCompileOptions,
 ): PromptLayersValidationResult {
   if (!isStructurallyValidConfig(config)) {
     return {
@@ -686,7 +1126,7 @@ export function validatePromptLayersConfig(
       maxBytes: AGENTS_MD_MAX_BYTES,
     };
   }
-  const agentsBytes = utf8ByteLength(getEffectiveCompiled(config).agents);
+  const agentsBytes = utf8ByteLength(getEffectiveCompiled(config, options).agents);
   if (agentsBytes <= AGENTS_MD_MAX_BYTES) {
     return { ok: true, agentsBytes };
   }
@@ -1252,5 +1692,12 @@ export function applyRawEdits(
       systemPrompt: passthroughOrNull(systemPromptRaw, systemPromptResult),
       tail: passthroughOrNull(tailRaw, tailResult),
     },
+    toolPrompts: normalizeToolPromptItems(config?.toolPrompts),
+    ...(resolveToolPromptMode(config?.toolPromptMode) !== 'standard'
+      ? { toolPromptMode: resolveToolPromptMode(config?.toolPromptMode) }
+      : {}),
+    ...(resolveToolPromptReadPolicy(config?.toolPromptReadPolicy) !== 'always'
+      ? { toolPromptReadPolicy: resolveToolPromptReadPolicy(config?.toolPromptReadPolicy) }
+      : {}),
   };
 }

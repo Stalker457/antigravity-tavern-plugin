@@ -16,6 +16,8 @@ import type {
   AcpPromptLayersChatScopeOption,
   AcpPromptLayersConfig,
   PromptLayersScope,
+  ToolPromptSyncRequest,
+  ToolPromptSyncResponse,
 } from '../shared/prompt-layers.js';
 import {
   effectivePayloadConversationId,
@@ -64,6 +66,13 @@ export const BRIDGE_EVENTS = [
    * 「诊断日志」Tab 的手动刷新 / 按需加载，绝不因此启动任何轮询。
    */
   'ACP_PROMPT_CHUNKED',
+  /**
+   * 后台静默刷新发现可用模型列表发生变化时的推送广播。
+   *
+   * 仅在列表实际变更时推送（无变化时服务端静默不发）；前端收到后立即更新下拉列表
+   * 并弹出短暂提示「模型列表已更新」。
+   */
+  'MODELS_UPDATED',
 ] as const;
 
 export type BridgeEventName = (typeof BRIDGE_EVENTS)[number];
@@ -880,6 +889,14 @@ export interface AcpPromptChunkedEvent {
   ts: number;
 }
 
+/** SSE `MODELS_UPDATED` 事件载荷（后台刷新发现模型列表变动时下发）。 */
+export interface ModelsUpdatedEvent {
+  models: AgyModelOption[];
+  selectedModel: string;
+  staleSelectedModel: boolean;
+  fetchedAt: number;
+}
+
 /** `POST /ui/restart-service` 响应体。 */
 export interface RestartServiceResponse {
   ok: boolean;
@@ -1515,7 +1532,11 @@ export function normalizeAcpPromptLayersPayload(
   // 红线：`config.tail.includeFullPreset`（布尔值，缺省 false）由共享引擎
   // 逐值保留，绝不在读取 / 保存归一化链路里被丢弃，供尾部提醒开关即时切换。
   const config = normalizePromptLayersConfig(raw.config);
-  const fallbackCompiled = getCompiledStats(config);
+  const scopeDir =
+    typeof raw.promptLibraryScopeDir === 'string' && raw.promptLibraryScopeDir.trim()
+      ? raw.promptLibraryScopeDir.trim()
+      : undefined;
+  const fallbackCompiled = getCompiledStats(config, scopeDir ? { scopeDir } : undefined);
   const rawCompiled =
     raw.compiled && typeof raw.compiled === 'object' && !Array.isArray(raw.compiled)
       ? (raw.compiled as Record<string, unknown>)
@@ -1525,14 +1546,27 @@ export function normalizeAcpPromptLayersPayload(
     return Number.isFinite(numeric) && numeric >= 0 ? Math.trunc(numeric) : fallback;
   };
   const maxBytes = readBytes('agentsMaxBytes', fallbackCompiled.agentsMaxBytes);
+  const compiledPayload: AcpPromptLayersApiPayload['compiled'] = {
+    agentsBytes: readBytes('agentsBytes', fallbackCompiled.agentsBytes),
+    systemPromptBytes: readBytes('systemPromptBytes', fallbackCompiled.systemPromptBytes),
+    tailBytes: readBytes('tailBytes', fallbackCompiled.tailBytes),
+    agentsMaxBytes: maxBytes > 0 ? maxBytes : fallbackCompiled.agentsMaxBytes,
+  };
+  const rawCatalogBytes = Number(rawCompiled.toolPromptCatalogBytes);
+  if (Number.isFinite(rawCatalogBytes) && rawCatalogBytes >= 0) {
+    compiledPayload.toolPromptCatalogBytes = Math.trunc(rawCatalogBytes);
+  } else if (typeof fallbackCompiled.toolPromptCatalogBytes === 'number') {
+    compiledPayload.toolPromptCatalogBytes = fallbackCompiled.toolPromptCatalogBytes;
+  }
+  const rawEnabledCount = Number(rawCompiled.enabledToolPromptsCount);
+  if (Number.isFinite(rawEnabledCount) && rawEnabledCount >= 0) {
+    compiledPayload.enabledToolPromptsCount = Math.trunc(rawEnabledCount);
+  } else if (typeof fallbackCompiled.enabledToolPromptsCount === 'number') {
+    compiledPayload.enabledToolPromptsCount = fallbackCompiled.enabledToolPromptsCount;
+  }
   const payload: AcpPromptLayersApiPayload = {
     config,
-    compiled: {
-      agentsBytes: readBytes('agentsBytes', fallbackCompiled.agentsBytes),
-      systemPromptBytes: readBytes('systemPromptBytes', fallbackCompiled.systemPromptBytes),
-      tailBytes: readBytes('tailBytes', fallbackCompiled.tailBytes),
-      agentsMaxBytes: maxBytes > 0 ? maxBytes : fallbackCompiled.agentsMaxBytes,
-    },
+    compiled: compiledPayload,
     guardrailText: typeof raw.guardrailText === 'string' ? raw.guardrailText : '',
     pendingManualTrigger: raw.pendingManualTrigger === true,
     systemPromptNeedsSessionRefresh: raw.systemPromptNeedsSessionRefresh === true,
@@ -1550,6 +1584,9 @@ export function normalizeAcpPromptLayersPayload(
   }
   if (Array.isArray(raw.chatScopes)) {
     payload.chatScopes = normalizeAcpPromptLayersChatScopes(raw.chatScopes);
+  }
+  if (scopeDir) {
+    payload.promptLibraryScopeDir = scopeDir;
   }
   return payload;
 }
@@ -2195,6 +2232,17 @@ export function normalizeAcpPromptChunkedEvent(raw: unknown): AcpPromptChunkedEv
     mode: typeof value.mode === 'string' ? value.mode.trim() : '',
     message: typeof value.message === 'string' ? value.message.trim() : '',
     ts: safeNonNegativeInt(value.ts),
+  };
+}
+
+/** 归一化 SSE `MODELS_UPDATED` 事件载荷。 */
+export function normalizeModelsUpdatedEvent(raw: unknown): ModelsUpdatedEvent {
+  const normalized = normalizeModelsResponse(raw);
+  return {
+    models: normalized.models,
+    selectedModel: normalized.selectedModel,
+    staleSelectedModel: normalized.staleSelectedModel,
+    fetchedAt: safeNonNegativeInt(normalized.fetchedAt),
   };
 }
 
@@ -5532,6 +5580,56 @@ export class BridgeClient {
         throw new PromptLayersRequestError(message, code);
       }
       return normalizeAcpPromptLayersPayload(record);
+    } catch (error) {
+      if (error instanceof PromptLayersRequestError) throw error;
+      throw new PromptLayersRequestError(formatBridgeRequestError(error));
+    }
+  }
+
+  /**
+   * 前端临发包宏展开同步（`POST /ui/acp/prompt-layers/tool-prompts/sync`）。
+   *
+   * 只更新当前生效作用域中已启用白名单条目的磁盘 `.md` 文件，
+   * 绝不触碰 `AGENTS.md` 与持久化模板。
+   */
+  async syncAcpToolPrompts(
+    request: ToolPromptSyncRequest,
+  ): Promise<ToolPromptSyncResponse> {
+    const items = Array.isArray(request?.items) ? request.items : [];
+    const body: ToolPromptSyncRequest = {
+      scope: request?.scope === 'chat' ? 'chat' : 'global',
+      ...(typeof request?.chatKey === 'string' && request.chatKey.trim()
+        ? { chatKey: request.chatKey.trim() }
+        : {}),
+      items,
+    };
+    try {
+      const response = await requestJson<Record<string, unknown>>(
+        '/ui/acp/prompt-layers/tool-prompts/sync',
+        { method: 'POST', body: JSON.stringify(body) },
+        { acceptErrorBody: true, timeoutMs: PROMPT_LAYERS_SAVE_TIMEOUT_MS },
+      );
+      const record =
+        response && typeof response === 'object' && !Array.isArray(response)
+          ? (response as Record<string, unknown>)
+          : null;
+      if (!record) {
+        throw new PromptLayersRequestError('工具提示词同步失败，服务端返回了无法识别的响应');
+      }
+      const errorCode = typeof record.error === 'string' ? record.error.trim() : '';
+      if (record.ok === false || errorCode) {
+        const { message, code } = readPromptLayersErrorMessage(
+          record,
+          '工具提示词同步失败，请稍后重试',
+        );
+        throw new PromptLayersRequestError(message, code);
+      }
+      const updatedRaw = Number(record.updatedCount);
+      return {
+        ok: true,
+        updatedCount:
+          Number.isFinite(updatedRaw) && updatedRaw >= 0 ? Math.trunc(updatedRaw) : 0,
+      };
     } catch (error) {
       if (error instanceof PromptLayersRequestError) throw error;
       throw new PromptLayersRequestError(formatBridgeRequestError(error));

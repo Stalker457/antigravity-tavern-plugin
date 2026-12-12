@@ -48,11 +48,15 @@ import {
   type AcpSessionStatus,
   type AcpUsageStats,
   type AcpEnsureSessionResult,
+  type NarrativeToolGuardrailMode,
 } from '../acp-driver/index.js';
 import {
   TAIL_INTERVAL_DEFAULT,
   TAIL_INTERVAL_MAX,
   TAIL_INTERVAL_MIN,
+  getEnabledToolPrompts,
+  resolveToolPromptMode,
+  resolveToolPromptReadPolicy,
   type AcpPromptLayersConfig,
   type PromptLayersCompiledSections,
 } from '../shared/prompt-layers.js';
@@ -87,6 +91,7 @@ import {
   formatCoreReminder,
   formatPrefillHint,
   isExpandedTailUserMessage,
+  isUserInputCoveredInContext,
   parsePromptMessages,
 } from './prompt-flattener.js';
 import {
@@ -193,8 +198,8 @@ export const ACP_BACKGROUND_BLOCK_MESSAGE =
 /** 非流式 / 流式共用的稳定错误类型。 */
 export const ACP_BACKGROUND_BLOCK_TYPE = 'background_extension_blocked';
 
-/** ACP 模型列表探测的超时上限（毫秒）：绝不让 UI 阻塞在子进程探测上。 */
-export const ACP_MODELS_PROBE_TIMEOUT_MS = 5_000;
+/** ACP 模型列表探测的超时上限（毫秒）：兼容 NAS / 代理冷启动且不让 UI 无限阻塞。 */
+export const ACP_MODELS_PROBE_TIMEOUT_MS = 15_000;
 
 /**
  * SillyTavern Custom OpenAI 请求里恒定的桥接占位模型名。
@@ -823,6 +828,10 @@ export interface AcpPromptLayersStoreLike {
   resetTailTurn(chatKey: string): void;
   /** 可选：清零全部计数。 */
   resetAllTailTurns?(): void;
+  /** 可选：返回当前生效作用域的按需工具提示词落盘目录路径（用于并发串行键隔离）。 */
+  getToolPromptScopeDir?(chatKey?: string): string;
+  /** 可选：同步当前生效作用域的按需工具提示词文件（不覆写已同步的宏展开内容）。 */
+  syncToolPromptFiles?(chatKey?: string): unknown;
 }
 
 /** 协调器为 ACP 引擎提供的广播出口（由 `BridgeCoordinator` 实现）。 */
@@ -1770,6 +1779,46 @@ export class AcpChatEngine {
     }
   }
 
+  /**
+   * 计算本轮工作区磁盘同步串行键（覆盖 `AGENTS.md` + 工具提示词模式 / 作用域 / 已启用 ID 列表）。
+   *
+   * 绝不含任何工具提示词正文，仅用元信息区分不同 Plan C / 技能集，防止两个拥有相同
+   * 433 B `AGENTS.md` 但启用不同原生 Skill 的对话在 `.agents/skills/` 上互相踩踏；
+   * 相同指纹的并发回合仍保持零等待共享槽位。
+   */
+  private resolveAgentsSyncSlotKey(chatKey: string, desiredAgents: string): string {
+    const store = this.promptLayersStore;
+    if (!store) return desiredAgents;
+    try {
+      const config = store.getConfig(chatKey);
+      const mode = resolveToolPromptMode(config?.toolPromptMode);
+      const readPolicy = resolveToolPromptReadPolicy(config?.toolPromptReadPolicy);
+      const enabledIds = getEnabledToolPrompts(config?.toolPrompts)
+        .map((item) => item.id)
+        .sort()
+        .join(',');
+      const scopeDir =
+        typeof store.getToolPromptScopeDir === 'function'
+          ? String(store.getToolPromptScopeDir(chatKey) ?? '')
+          : typeof store.hasChatOverride === 'function' && store.hasChatOverride(chatKey)
+            ? 'chat:' + chatKey
+            : 'global';
+      return (
+        desiredAgents +
+        '\u0000' +
+        mode +
+        '\u0000' +
+        readPolicy +
+        '\u0000' +
+        scopeDir +
+        '\u0000' +
+        enabledIds
+      );
+    } catch {
+      return desiredAgents;
+    }
+  }
+
   /** 某 `chatKey` 当前生效的 `systemPrompt` 文本（未注入 store / 异常时为空串）。 */
   private resolveDesiredSystemPromptForChat(chatKey: string): string {
     const store = this.promptLayersStore;
@@ -1778,6 +1827,25 @@ export class AcpChatEngine {
       return String(store.getEffectiveSections(chatKey)?.systemPrompt ?? '');
     } catch {
       return '';
+    }
+  }
+
+  /**
+   * 某 `chatKey` 当前生效的工具提示词护栏模式：
+   * - 未启用任何工具提示词（0 条）→ `'none'`（保持原样 3 行严格禁工具护栏）；
+   * - 已启用 >= 1 条工具提示词 → 按当前读取策略返回 `'always'` 或 `'on_demand'`，
+   *   消除 `systemPrompt.append` 禁令与 `AGENTS.md` / 原生 `<skills>` 的左右互搏。
+   */
+  private resolveDesiredToolGuardrailModeForChat(chatKey: string): NarrativeToolGuardrailMode {
+    const store = this.promptLayersStore;
+    if (!store) return 'none';
+    try {
+      const config = store.getConfig(chatKey);
+      const enabled = getEnabledToolPrompts(config?.toolPrompts);
+      if (enabled.length === 0) return 'none';
+      return resolveToolPromptReadPolicy(config?.toolPromptReadPolicy);
+    } catch {
+      return 'none';
     }
   }
 
@@ -1901,6 +1969,22 @@ export class AcpChatEngine {
   /** 注册「会话已重建 / 换新」回调（控制器据此清零刷新提示）。 */
   setSessionRebuiltHandler(handler: (() => void) | null): void {
     this.sessionRebuiltHandler = typeof handler === 'function' ? handler : null;
+  }
+
+  /**
+   * 动态更新工具提示词护栏放行模式（仅当会话管理器支持时生效）。
+   */
+  setToolGuardrailMode(mode: NarrativeToolGuardrailMode): boolean {
+    const manager = this.manager as AcpManagerLike & {
+      setToolGuardrailMode?: (value: NarrativeToolGuardrailMode) => void;
+    };
+    if (typeof manager.setToolGuardrailMode !== 'function') return false;
+    try {
+      manager.setToolGuardrailMode(mode);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -2800,12 +2884,63 @@ export class AcpChatEngine {
     const debugSessionStart = this.debugClock();
     /** 详细诊断：本轮会话来源（`new` / `resume`），由 driven 结果如实给出。 */
     let debugSessionMode = 'unknown';
+    /**
+     * 本轮持有的 `AGENTS.md` 与按需工具提示词磁盘同步串行槽位释放函数。
+     *
+     * 红线：在 `ensureSession`（`session/new`）之前取得并同步磁盘，确保 `agy acp` 建档
+     * 扫描 `.agents/skills/<id>/SKILL.md` 与 `AGENTS.md` 时看到的已是本对话的最终状态；
+     * 外层 `finally` 保证所有路径（`ensureSession` 抛错、`chunkPlan.status === 'rejected'`
+     * 返回 400、正常结束、用户取消、未知异常）都只释放一次，绝不让锁永久悬挂。
+     */
+    let releaseAgentsSlot: (() => void) | null = null;
+    const releaseAgentsSlotOnce = (): void => {
+      if (!releaseAgentsSlot) return;
+      const release = releaseAgentsSlot;
+      releaseAgentsSlot = null;
+      try {
+        release();
+      } catch {
+        // 释放异常绝不影响回合收尾。
+      }
+    };
+
+    try {
+      // ---- 建档前同步 `<workspace>/AGENTS.md` 与按需工具提示词（含 Plan C 原生 Skill） ----
+      // 统一锁序：先拿 `agentsSyncSlot`，再进入 `withEnsureSessionAppendLock`，杜绝跨锁死锁。
+      if (this.promptLayersStore) {
+        try {
+          const store = this.promptLayersStore;
+          const workspace = String(store.getWorkspaceDir() ?? '');
+          if (workspace) {
+            const desiredAgents = this.resolveDesiredAgentsForChat(chatKey);
+            const syncSlotKey = this.resolveAgentsSyncSlotKey(chatKey, desiredAgents);
+            releaseAgentsSlot = await this.acquireAgentsSyncSlot(syncSlotKey);
+            this.syncAgentsMdForChat(workspace, desiredAgents);
+            if (typeof store.syncToolPromptFiles === 'function') {
+              try {
+                store.syncToolPromptFiles(chatKey);
+              } catch (toolSyncErr) {
+                this.log(
+                  'warn',
+                  'tool prompt library sync failed code=' + describeErrorCode(toolSyncErr),
+                );
+              }
+            }
+          }
+        } catch (error) {
+          // 只回显错误码：绝不把 AGENTS.md 正文写进任何日志。
+          this.log('warn', 'agents.md hot switch failed code=' + describeErrorCode(error));
+        }
+      }
+
     try {
       let ensured: AcpEnsureSessionResult;
       if (this.promptLayersStore) {
-        // 建档前热下发该对话的 systemPrompt：内置护栏由会话管理器恒前置。
+        // 建档前热下发该对话的 systemPrompt 与工具护栏模式：内置护栏由会话管理器恒前置。
         desiredSystemPromptForChat = this.resolveDesiredSystemPromptForChat(chatKey);
+        const desiredToolGuardrailMode = this.resolveDesiredToolGuardrailModeForChat(chatKey);
         const prepareSession = async (): Promise<AcpEnsureSessionResult> => {
+          this.setToolGuardrailMode(desiredToolGuardrailMode);
           this.setCustomSystemPromptAppend(desiredSystemPromptForChat);
           return this.manager.ensureSession(chatKey, modelForRequest);
         };
@@ -3250,13 +3385,6 @@ export class AcpChatEngine {
     // 完整预设重灌）；真正的写入放在下方 try 内、`session/prompt` 之前，
     // finally 无条件清理。
     let tailDispatchWorkspace = '';
-    /**
-     * 本轮持有的 `AGENTS.md` 串行槽位释放函数。
-     *
-     * 红线：必须在 `finally` 里释放 —— 正常 / 取消 / 异常三条路径都要唤醒
-     * 等待不同 `AGENTS.md` 的并发回合，绝不让锁永久悬挂。
-     */
-    let releaseAgentsSlot: (() => void) | null = null;
 
     this.inFlight += 1;
     // 立刻广播 busy=true，让前端即时显示「ACP 生成中」。
@@ -3288,25 +3416,6 @@ export class AcpChatEngine {
     };
 
     try {
-      // ---- 方式 A：发送前按本轮 `chatKey` 热切换 `<workspace>/AGENTS.md` ----
-      // 红线：必须在 `session/prompt` 真正发出之前完成；不同内容并发时先等前一批
-      // 在途回合结束（极轻量按内容串行锁），保证各自发出那一刻磁盘 100% 匹配。
-      // 内容一致时**零写盘**（内存指纹 + 磁盘真实状态双重核对）。
-      if (this.promptLayersStore) {
-        try {
-          const store = this.promptLayersStore;
-          const workspace = String(store.getWorkspaceDir() ?? '');
-          if (workspace) {
-            const desiredAgents = this.resolveDesiredAgentsForChat(chatKey);
-            releaseAgentsSlot = await this.acquireAgentsSyncSlot(desiredAgents);
-            this.syncAgentsMdForChat(workspace, desiredAgents);
-          }
-        } catch (error) {
-          // 只回显错误码：绝不把 AGENTS.md 正文写进任何日志。
-          this.log('warn', 'agents.md hot switch failed code=' + describeErrorCode(error));
-        }
-      }
-
       // 红线：`session/prompt` 之前写入本轮尾部提醒；触发后由 finally 无条件清理，
       // 多聊天并发按 sessionId 隔离，绝不串台。
       //
@@ -3674,16 +3783,10 @@ export class AcpChatEngine {
       this.inFlight = Math.max(0, this.inFlight - 1);
       detach();
       this.broadcastStatus(chatKey);
-      // `AGENTS.md` 槽位最后释放：唤醒等待不同内容的并发回合，绝不让锁悬挂。
-      if (releaseAgentsSlot) {
-        const release = releaseAgentsSlot;
-        releaseAgentsSlot = null;
-        try {
-          release();
-        } catch {
-          // 释放异常绝不影响回合收尾。
-        }
-      }
+    }
+    } finally {
+      // `AGENTS.md` 与工具提示词槽位最后释放：覆盖建档失败、超限拒发与正常/取消/异常全部路径。
+      releaseAgentsSlotOnce();
     }
   }
 
@@ -4530,7 +4633,9 @@ export class AcpChatEngine {
       sections.push(CONTINUE_NOTICE);
     }
     const userText = String(lastUserInput ?? '').trim();
-    if (userText) sections.push(userText);
+    if (userText && !isUserInputCoveredInContext(context, userText)) {
+      sections.push(userText);
+    }
     // Batch 2 长对话保活：严格插在「用户输入之后、### Prefill Hint 之前」。
     // 绝不预填插件自造规则（custom 模式为用户原文，full_preset 为酒馆原生预设）。
     const notes = String(keepAliveText ?? '').trim();
@@ -4667,7 +4772,10 @@ export class AcpChatEngine {
     // systemMessage → swipe 提示 → continue 提示 → 用户正文 → 保活提醒 → 预填提示。
     if (input.swipeNotice) pushSegment('notice', '提示', input.swipeNotice);
     if (input.continueNotice) pushSegment('notice', '提示', input.continueNotice);
-    pushSegment('user', 'user', input.lastUserInput);
+    const traceUserText = String(input.lastUserInput ?? '').trim();
+    if (traceUserText && !isUserInputCoveredInContext(systemMessage.trim(), traceUserText)) {
+      pushSegment('user', 'user', input.lastUserInput);
+    }
     // Batch 2：长对话保活分段必须如实出现在「↑ 发送」轨迹里（role 恒为 system）。
     if (input.keepAliveText) {
       pushSegment('system', '保活提醒', input.keepAliveText);
