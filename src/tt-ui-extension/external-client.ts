@@ -38,7 +38,14 @@ import type {
 } from '../shared/ui/acp-types';
 import type { TtRemoteUsageDeltaRecord } from './tt-usage-store';
 
-export const BRIDGE_MODEL_ID = 'antigravity-bridge';
+export const BRIDGE_MODEL_ID = 'antigravity-gemini';
+/** 历史桥接占位模型名（过渡期向下兼容旧节点与升级前本地配置，待旧版存量清零后移除）。 */
+export const LEGACY_BRIDGE_MODEL_ID = 'antigravity-bridge';
+export const ACCEPTED_BRIDGE_MODEL_IDS = [BRIDGE_MODEL_ID, LEGACY_BRIDGE_MODEL_ID] as const;
+export type AcceptedBridgeModelId = (typeof ACCEPTED_BRIDGE_MODEL_IDS)[number];
+
+export const isBridgeModelId = (value: unknown): value is AcceptedBridgeModelId =>
+  typeof value === 'string' && (value === BRIDGE_MODEL_ID || value === LEGACY_BRIDGE_MODEL_ID);
 export const BRIDGE_V1_PATH = '/tt/v1';
 export const TT_BRIDGE_PROTOCOL_VERSION = 1;
 export const TT_CLIENT_ID_HEADER_NAME = 'X-Agy-Client-Id';
@@ -572,7 +579,7 @@ export interface PairResult extends BridgeInfo {
   clientId?: string;
   v1ApiKey: string;
   v1Path: typeof BRIDGE_V1_PATH;
-  bridgeModel: typeof BRIDGE_MODEL_ID;
+  bridgeModel: AcceptedBridgeModelId;
 }
 export interface StatusResult extends BridgeInfo {
   engineMode: 'acp';
@@ -753,7 +760,7 @@ function validPairResponse(v: Json, nodeSecret: string): boolean {
   if (!isValidBridgeSecretToken(uiToken) || !isValidBridgeSecretToken(v1ApiKey)) return false;
   if (uiToken === v1ApiKey || uiToken === nodeSecret || v1ApiKey === nodeSecret) return false;
   if (containsCredential(instanceId, [nodeSecret, uiToken, v1ApiKey])) return false;
-  return v.v1Path === BRIDGE_V1_PATH && v.bridgeModel === BRIDGE_MODEL_ID;
+  return v.v1Path === BRIDGE_V1_PATH && isBridgeModelId(v.bridgeModel);
 }
 
 function statusKind(status: number, path: string, serverCode?: string): BridgeErrorKind {

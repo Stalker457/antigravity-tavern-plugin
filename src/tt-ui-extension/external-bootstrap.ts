@@ -34,7 +34,7 @@ import type {
   OfficialQuotaSnapshot,
 } from '../shared/ui/acp-types';
 import {
-  BRIDGE_MODEL_ID, ExternalBridgeError, TT_CLIENT_ID_HEADER_NAME, TtNodeClient,
+  ACCEPTED_BRIDGE_MODEL_IDS, BRIDGE_MODEL_ID, ExternalBridgeError, TT_CLIENT_ID_HEADER_NAME, TtNodeClient,
   buildNodeV1Url, deleteNodeToken, isExactExternalBridgeV1Url, isModelRejected,
   isValidBridgeSecretToken, normalizeNodeEndpoint, parseNodePairingInput, readNodeToken,
   withDeadline,
@@ -1018,6 +1018,15 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       catch { owned = false; }
     }
     view.owned = owned;
+    if (owned && node && view.stage === 'BOUND' && !view.working) {
+      try {
+        if (host.migrateLegacyBridgeModel?.(node.v1Url)) {
+          getContext().saveSettingsDebounced?.();
+        }
+      } catch {
+        /* Best-effort migration of legacy bridge model. */
+      }
+    }
     if (routeChanged && nextRoute === 'bridge' && !view.working && !auth &&
         node && owned && view.stage === 'BOUND' && view.credentialState === 'valid' &&
         authorizeFromStorage(node) && authorized()) {
@@ -1507,7 +1516,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     try { settings = getContext().chatCompletionSettings; } catch { return false; }
     if (data === settings) return false;
     if (!isAllowedMainTurnPayload(data, raw => isExactExternalBridgeV1Url(raw, t.expectedV1Url), {
-      requireOpenAiCompatFormat: true, expectedModel: BRIDGE_MODEL_ID, expectedSecretId: t.expectedSecretId,
+      requireOpenAiCompatFormat: true, expectedModel: ACCEPTED_BRIDGE_MODEL_IDS, expectedSecretId: t.expectedSecretId,
     })) return false;
     const record = data as Record<string, unknown>;
     const payloadType = normalizeMainTurnType(record.type);

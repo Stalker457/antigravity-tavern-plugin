@@ -1,7 +1,7 @@
 import { classifyEndpointSecurity } from '../shared/remote-node-protocol';
 import {
   BRIDGE_MODEL_ID, BRIDGE_V1_PATH, ExternalBridgeError, TtNodeClient, buildNodeV1Url,
-  clearLegacyRememberedAuth, deleteNodeToken, isValidBridgeSecretToken, isValidTtClientIdToken,
+  clearLegacyRememberedAuth, deleteNodeToken, isBridgeModelId, isValidBridgeSecretToken, isValidTtClientIdToken,
   normalizeNodeEndpoint, readNodeToken, validateStoredNodeToken, writeNodeToken, type NodePairingInput, type StorageLike,
   type StoredNodeToken,
 } from './external-client';
@@ -1083,7 +1083,7 @@ export class ExternalBinding {
     if (pairResult.v1Path !== undefined && pairResult.v1Path !== BRIDGE_V1_PATH) {
       throw new TtBindingError('INVALID_PAIRING', '节点 V1 路径不符合当前协议版本。');
     }
-    if (pairResult.bridgeModel !== undefined && pairResult.bridgeModel !== BRIDGE_MODEL_ID) {
+    if (pairResult.bridgeModel !== undefined && !isBridgeModelId(pairResult.bridgeModel)) {
       throw new TtBindingError('INVALID_PAIRING', '节点使用的桥接模型不符合当前协议版本。');
     }
     const hasCaPem = pairing.hasCaPem === true || (typeof pairing.caPem === 'string' && pairing.caPem.length > 0);
@@ -1856,6 +1856,20 @@ export class ExternalBinding {
           binding = store.binding;
         }
         return { status: 'external_api', activeNodeId: node.id };
+      }
+
+      // 存量旧版绑定平滑迁移：将历史占位名 antigravity-bridge 升级为 antigravity-gemini，
+      // 修正 TauriTavern 预设界面分词器回退问题，同时不触碰非桥接/外部配置。
+      if (this.host.migrateLegacyBridgeModel(node.v1Url)) {
+        try {
+          await this.host.withConnectionValidationSuspended('agy-tt-migrate-model', async () => {
+            signal?.throwIfAborted();
+            await this.host.saveSettings();
+          });
+        } catch {
+          /* Best-effort persistence for legacy bridge model migration. */
+        }
+        signal?.throwIfAborted();
       }
 
       if (binding.pendingDeleteSecretId) {

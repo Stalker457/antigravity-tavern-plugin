@@ -61,7 +61,13 @@ import {
 export const TT_BRIDGE_DIR_NAME = 'tt-bridge';
 export const TT_CREDENTIALS_FILE_NAME = 'tt-credentials.json';
 export const TT_BRIDGE_LOCK_FILE_NAME = 'tt-bridge.lock';
-export const TT_BRIDGE_MODEL = 'antigravity-bridge';
+export const TT_BRIDGE_MODEL = 'antigravity-gemini';
+/**
+ * 历史兼容占位模型名：过渡期继续在 `/tt/pair` 与 `/tt/v1/models` 保留，
+ * 确保未升级的旧版 TauriTavern 扩展仍可与新版远端节点配对与探测；
+ * 待旧版本存量清零后再移除。
+ */
+export const TT_LEGACY_BRIDGE_MODEL = 'antigravity-bridge';
 export const TT_HUMAN_INTENT_TICKET_TTL_MS = 120_000;
 export const TT_PROBE_CACHE_TTL_MS = 30_000;
 
@@ -1314,7 +1320,9 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
           ...(id ? { clientId: id } : {}),
           v1ApiKey: creds.v1ApiKey,
           v1Path: '/tt/v1',
-          bridgeModel: TT_BRIDGE_MODEL,
+          // 过渡期兼容：继续返回 TT_LEGACY_BRIDGE_MODEL，避免未升级的旧版 TT 前端配对校验失败；
+          // 新版 TT 前端同时接受 TT_BRIDGE_MODEL 与 TT_LEGACY_BRIDGE_MODEL，并统一写入 TT_BRIDGE_MODEL。
+          bridgeModel: TT_LEGACY_BRIDGE_MODEL,
         },
         { 'Cache-Control': 'no-store' },
       );
@@ -1361,6 +1369,12 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
             object: 'model',
             created: createdAtSec,
             owned_by: TT_BRIDGE_MODEL,
+          },
+          {
+            id: TT_LEGACY_BRIDGE_MODEL,
+            object: 'model',
+            created: createdAtSec,
+            owned_by: TT_LEGACY_BRIDGE_MODEL,
           },
         ],
       });

@@ -52,6 +52,7 @@ const EVENT_NAMES: Record<string, string> = {
   CONNECTION_PROFILE_LOADED: 'connection_profile_loaded',
   CONNECTION_PROFILE_CREATED: 'connection_profile_created',
   CONNECTION_PROFILE_UPDATED: 'connection_profile_updated',
+  CHATCOMPLETION_MODEL_CHANGED: 'chatcompletion_model_changed',
 };
 
 /** 记录用户原连接的真实散落字段（Profile 可能只保存部分字段）。 */
@@ -334,12 +335,13 @@ export async function ensureApiConnected(timeoutMs = 5_000, fresh = false, signa
  *
  * 刷新页面后配置保留：所有变更最终通过 ST 原生 `saveSettingsDebounced()` 落盘。
  */
-export function applyBridgeSettings(binding: BridgeBinding): void {
+function applyBridgeSettingsInternal(binding: BridgeBinding, forceNotifyModelChange = false): void {
   const context = getContextSafe();
   const settings = context?.chatCompletionSettings;
   const bridgeUrl = normalizeBridgeUrl(binding.bridgeV1Url);
   const model = binding.bridgeModel;
   let changed = false;
+  let modelChanged = false;
 
   // 1) 先写 oai_settings（即使 DOM 尚未渲染也能保证内存态一致）。
   if (settings) {
@@ -354,6 +356,7 @@ export function applyBridgeSettings(binding: BridgeBinding): void {
     if (settings.custom_model !== model) {
       settings.custom_model = model;
       changed = true;
+      modelChanged = true;
     }
     if (settings.stream_openai !== true) {
       settings.stream_openai = true;
@@ -389,6 +392,26 @@ export function applyBridgeSettings(binding: BridgeBinding): void {
     modelElement.value = model;
     dispatch(modelElement, 'input');
     changed = true;
+    modelChanged = true;
+  }
+
+  // 若 `#model_custom_select` 已加载匹配选项但仍停在 None / 旧项，则同步选中并触发 change，
+  // 让 ST 原生 onModelChange 刷新 PromptManager 分词器；否则在模型确实变化时补发模型变更事件。
+  let modelSelectDispatched = false;
+  const modelSelectElement = getSelect('model_custom_select');
+  if (modelSelectElement && modelSelectElement.value !== model) {
+    const hasMatchingOption = Array.from(modelSelectElement.options ?? []).some(
+      (option) => option.value === model,
+    );
+    if (hasMatchingOption) {
+      modelSelectElement.value = model;
+      dispatch(modelSelectElement, 'change');
+      changed = true;
+      modelSelectDispatched = true;
+    }
+  }
+  if ((modelChanged || forceNotifyModelChange) && !modelSelectDispatched) {
+    emitProfileEvent('CHATCOMPLETION_MODEL_CHANGED', model);
   }
 
   const streamElement = getInput('stream_toggle');
@@ -415,6 +438,10 @@ export function applyBridgeSettings(binding: BridgeBinding): void {
 
   // 4) 只有真实变更才落盘（debounce 版本足够，ST 会合并短时间内的多次保存）。
   if (changed) saveSettings();
+}
+
+export function applyBridgeSettings(binding: BridgeBinding): void {
+  applyBridgeSettingsInternal(binding, false);
 }
 
 /* ------------------------------------------------------------------ *
@@ -1250,6 +1277,7 @@ export async function activateBridgeConnectionProfile(
     };
   }
 
+  const previousModel = readCurrentConnection().customModel;
   const ensured = ensureBridgeConnectionProfile(binding, previousActiveSecretId);
   const cm = getConnectionManager();
 
@@ -1289,8 +1317,8 @@ export async function activateBridgeConnectionProfile(
       restoredProfileId: null, restoredSecretId: null, reason: 'profile_selection_changed' };
   }
 
-  // UUID 和运行时目标都已确认，最后校正流式与反代字段。
-  applyBridgeSettings(binding);
+  // UUID 和运行时目标都已确认，最后校正流式、反代与模型下拉/分词器通知。
+  applyBridgeSettingsInternal(binding, previousModel !== binding.bridgeModel);
   saveSettings();
 
   return {

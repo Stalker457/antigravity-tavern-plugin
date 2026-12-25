@@ -117,8 +117,8 @@ const PLUGIN_ID = 'agy-tavern-bridge';
 /** Bridge v1 基础路径（与 Safe Mode 完全一致）。 */
 const BRIDGE_V1_PATH = '/api/plugins/' + PLUGIN_ID + '/v1';
 
-/** ACP 模式使用的 OpenAI 兼容模型名（与入口 BRIDGE_MODEL 同值）。 */
-export const ACP_BRIDGE_MODEL = 'antigravity-bridge';
+/** ACP 模式使用的 OpenAI 兼容模型名（与入口 BRIDGE_MODEL 及 /v1/models 统一）。 */
+export const ACP_BRIDGE_MODEL = 'antigravity-gemini';
 
 /** ACP SSE 客户端池心跳间隔（25 秒，与任务书契约逐字一致）。 */
 export const ACP_MODE_SSE_KEEPALIVE_MS = 25_000;

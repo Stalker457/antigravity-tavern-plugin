@@ -1,5 +1,6 @@
 import {
-  BRIDGE_MODEL_ID, ExternalBridgeError, isExactExternalBridgeV1Url, isValidBridgeSecretToken, withDeadline,
+  BRIDGE_MODEL_ID, ExternalBridgeError, LEGACY_BRIDGE_MODEL_ID, isBridgeModelId,
+  isExactExternalBridgeV1Url, isValidBridgeSecretToken, withDeadline,
 } from './external-client';
 
 export const SECRET_KEY_CUSTOM = 'api_key_custom';
@@ -43,6 +44,7 @@ export function resolveCustomAdditionalParamsSourceKey(format: unknown): CustomA
 
 export interface TtHostContext {
   eventSource: unknown;
+  eventTypes?: Record<string, string>;
   getRequestHeaders: () => HeadersInit;
   saveSettingsDebounced: () => unknown;
   mainApi: string;
@@ -116,6 +118,14 @@ function equal(a: unknown, b: unknown): boolean {
 }
 function matches(target: Settings, fields: Group) {
   return Object.entries(fields).every(([k, field]) => equal(target[k], field.applied));
+}
+function matchesEndpoint(target: Settings, endpoint: Group) {
+  return Object.entries(endpoint).every(([k, field]) => {
+    if (k === 'custom_model' && isBridgeModelId(target[k]) && isBridgeModelId(field.applied)) {
+      return true;
+    }
+    return equal(target[k], field.applied);
+  });
 }
 function assign(target: Settings, fields: Group, restore = false) {
   for (const [key, field] of Object.entries(fields)) {
@@ -233,7 +243,7 @@ class HostAdapter {
       ? store.nodes.filter(record).map(n => n.v1Url) : [];
     urls.push(target, binding.targetV1Url);
     return profiles.find(p => p.name === BRIDGE_PROFILE_NAME && p.api === 'custom' &&
-      p.model === BRIDGE_MODEL_ID && urls.some(url => typeof url === 'string' &&
+      isBridgeModelId(p.model) && urls.some(url => typeof url === 'string' &&
         url.endsWith('/tt/v1') && isExactExternalBridgeV1Url(p['api-url'], url))) ?? null;
   }
 
@@ -324,6 +334,19 @@ class HostAdapter {
     })) {
       const el = doc.querySelector('#' + id);
       if (record(el) && 'value' in el) el.value = value ?? '';
+    }
+    const modelSelect = doc.querySelector('#model_custom_select');
+    if (record(modelSelect) && 'value' in modelSelect) {
+      const targetModel = typeof this.settings.custom_model === 'string' ? this.settings.custom_model : '';
+      const rawOptions = modelSelect.options && typeof (modelSelect.options as { length?: unknown }).length === 'number'
+        ? Array.from(modelSelect.options as ArrayLike<unknown>)
+        : typeof modelSelect.querySelectorAll === 'function'
+          ? Array.from((modelSelect.querySelectorAll as (s: string) => ArrayLike<unknown>)('option'))
+          : [];
+      const hasOption = targetModel.length > 0 && rawOptions.some(opt => record(opt) && opt.value === targetModel);
+      if (hasOption && modelSelect.value !== targetModel) {
+        modelSelect.value = targetModel;
+      }
     }
     const baseUrl = typeof this.settings.custom_url === 'string'
       ? this.settings.custom_url.trim().replace(/\/+$/, '') : '';
@@ -449,8 +472,49 @@ class HostAdapter {
     };
   }
 
+  private emitModelChanged(model: string): void {
+    const source = this.ctx.eventSource;
+    if (!record(source) || typeof source.emit !== 'function') return;
+    const eventName =
+      (record(this.ctx.eventTypes) && typeof this.ctx.eventTypes.CHATCOMPLETION_MODEL_CHANGED === 'string'
+        ? this.ctx.eventTypes.CHATCOMPLETION_MODEL_CHANGED
+        : '') || 'chatcompletion_model_changed';
+    try {
+      const result = (source.emit as (name: string, ...args: unknown[]) => unknown)(eventName, model);
+      if (record(result) && typeof result.catch === 'function') {
+        (result.catch as (fn: () => void) => void)(() => {});
+      }
+    } catch {
+      /* Ignore host event bus errors during model notification. */
+    }
+  }
+
+  migrateLegacyBridgeModel(expectedV1Url: string): boolean {
+    if (this.isGenerating() || !this.ownsConnection(expectedV1Url)) return false;
+    const oai = this.settings;
+    const manager = this.extensionSettings.connectionManager;
+    const profile = this.findBridgeProfile(manager, expectedV1Url);
+    let modelChanged = false;
+    let profileChanged = false;
+    if (oai.custom_model === LEGACY_BRIDGE_MODEL_ID) {
+      oai.custom_model = BRIDGE_MODEL_ID;
+      modelChanged = true;
+    }
+    if (profile && profile.model === LEGACY_BRIDGE_MODEL_ID) {
+      profile.model = BRIDGE_MODEL_ID;
+      profileChanged = true;
+    }
+    if (!modelChanged && !profileChanged) return false;
+    this.syncControls();
+    if (modelChanged) {
+      this.emitModelChanged(BRIDGE_MODEL_ID);
+    }
+    return true;
+  }
+
   applyConnection(s: OriginalHostSnapshot) {
     const oai = this.settings;
+    const prevModel = oai.custom_model;
     const manager = this.extensionSettings.connectionManager;
     const targetUrl = s.endpoint.custom_url?.applied;
     const targetSecret = s.activeSecret?.applied;
@@ -472,6 +536,9 @@ class HostAdapter {
     assign(oai, s.api);
     assign(oai, s.endpoint);
     this.changeMainAPI(s.main_api.applied);
+    if (typeof oai.custom_model === 'string' && oai.custom_model !== prevModel) {
+      this.emitModelChanged(oai.custom_model);
+    }
   }
 
   private isBridgeManagedSelection(manager: unknown): boolean {
@@ -516,7 +583,7 @@ class HostAdapter {
     const routeMatches = !this.hasSelectedConnectionProfileOrItem() &&
       typeof expectedV1Url === 'string' && expectedV1Url.length > 0 &&
       mainApi === 'openai' && chatCompletionSource === 'custom' &&
-      customApiFormat === 'openai_compat' && customModel === BRIDGE_MODEL_ID &&
+      customApiFormat === 'openai_compat' && isBridgeModelId(customModel) &&
       isExactExternalBridgeV1Url(customUrl, expectedV1Url);
     const secretMatches = expectedSecretId === null ||
       (activeSecretCount === 1 && activeSecretId === expectedSecretId);
@@ -538,7 +605,7 @@ class HostAdapter {
     const oai = this.settings;
     return !this.hasSelectedConnectionProfileOrItem() &&
       this.script.main_api === 'openai' && oai.chat_completion_source === 'custom' &&
-      oai.custom_api_format === 'openai_compat' && oai.custom_model === BRIDGE_MODEL_ID &&
+      oai.custom_api_format === 'openai_compat' && isBridgeModelId(oai.custom_model) &&
       typeof expectedV1Url === 'string' && isExactExternalBridgeV1Url(oai.custom_url, expectedV1Url);
   }
 
@@ -552,7 +619,7 @@ class HostAdapter {
       typeof expectedUrl === 'string' &&
       this.script.main_api === s.main_api.applied &&
       matches(oai, s.api) &&
-      matches(oai, s.endpoint) &&
+      matchesEndpoint(oai, s.endpoint) &&
       isExactExternalBridgeV1Url(oai.custom_url, expectedUrl);
     // Whole-route protection (P0-5): never restore API/main_api/params when the user
     // has already switched the endpoint (e.g. DeepSeek with the same openai_compat format).
@@ -595,7 +662,7 @@ class HostAdapter {
         if (data.bypass === true) return { ok: false, reason: 'bypassed' };
         if (data.error) return { ok: false, reason: 'api_error' };
         const models = Array.isArray(data.data) ? data.data.filter(record) : [];
-        return models.some(m => m.id === BRIDGE_MODEL_ID)
+        return models.some(m => isBridgeModelId(m.id))
           ? { ok: true, models } : { ok: false, reason: 'model_missing' };
       });
     } catch (error) {

@@ -14,12 +14,18 @@ function record(value: unknown): value is Fields {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+function matchesExpectedModel(actual: unknown, expected?: string | readonly string[]): boolean {
+  if (expected === undefined || expected === '') return true;
+  if (typeof expected === 'string') return actual === expected;
+  return typeof actual === 'string' && expected.includes(actual);
+}
+
 export function isAllowedMainTurnPayload(data: unknown, isValidEndpoint: (url: unknown) => boolean,
-  options: { requireOpenAiCompatFormat?: boolean; expectedModel?: string; expectedSecretId?: string | null } = {}
+  options: { requireOpenAiCompatFormat?: boolean; expectedModel?: string | readonly string[]; expectedSecretId?: string | null } = {}
 ): boolean {
   if (!record(data) || data.chat_completion_source !== 'custom' ||
       (options.requireOpenAiCompatFormat && data.custom_api_format !== 'openai_compat') ||
-      (options.expectedModel && data.model !== options.expectedModel) ||
+      !matchesExpectedModel(data.model, options.expectedModel) ||
       isValidEndpoint(data.custom_url) !== true || !ALLOWED_MAIN_TURN_TYPES.has(normalizeMainTurnType(data.type)) ||
       data.dryRun === true || data.quiet === true) return false;
   for (const list of [data.tools, data.functions]) {
