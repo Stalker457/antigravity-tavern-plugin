@@ -1174,7 +1174,11 @@ export async function bootAcpMode(
   const canAutoBind = (current: ApiRouteSnapshot): boolean => {
     if (!identity.activeUrl || sawExternal || deferredBindForNodeSetup || isPaused) return false;
     if (current.route === 'bridge') {
-      return classifyBridgeEndpoint(current.customUrl, identity) === 'verified-legacy' || !hasBridgeHistory(identity);
+      return (
+        classifyBridgeEndpoint(current.customUrl, identity) === 'verified-legacy' ||
+        current.customModel.trim().toLowerCase() === 'antigravity-bridge' ||
+        !hasBridgeHistory(identity)
+      );
     }
     // 只有宿主明确加载完成且 Custom 配置为空，才视为首次安装。
     return settingsLoaded && current.emptyCustom && !hasBridgeHistory(identity);

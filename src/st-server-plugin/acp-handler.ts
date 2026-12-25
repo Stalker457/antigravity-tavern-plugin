@@ -226,17 +226,17 @@ export const ACP_MODELS_PROBE_TIMEOUT_MS = 15_000;
  * （切换模型后 502、重启后 `session/resume` 必然失败重建），因此必须在引擎入口
  * 统一屏蔽，改用 `#agy-model-select` 里用户真正选中的全局模型。
  */
-export const ACP_BRIDGE_PLACEHOLDER_MODEL = 'antigravity-bridge';
+export const ACP_BRIDGE_PLACEHOLDER_MODEL = 'antigravity-gemini';
 
 /**
- * 全部 ST 桥接占位模型名集合（统一屏蔽，绝不透传给 `agy acp` 的 `session/set_model`）。
+ * 全部 ST/TT 桥接占位模型名集合（统一屏蔽，绝不透传给 `agy acp` 的 `session/set_model`）。
  *
- * - `'antigravity-bridge'`：ACP 模式默认占位名（`acp-mode-controller.ts`）；
- * - `'antigravity-gemini'`：安全模式 / `/v1/models` 桥接占位名（`coordinator.ts`）。
+ * - `'antigravity-gemini'`：当前 ST/TT 统一桥接占位名（`acp-mode-controller.ts` / `coordinator.ts` / `tt-bridge.ts`）；
+ * - `'antigravity-bridge'`：历史版本兼容占位名（过渡期继续屏蔽，待旧版存量清零后移除）。
  */
 const ACP_BRIDGE_PLACEHOLDER_MODELS = new Set<string>([
   ACP_BRIDGE_PLACEHOLDER_MODEL,
-  'antigravity-gemini',
+  'antigravity-bridge',
 ]);
 
 /**
@@ -6264,7 +6264,7 @@ export class AcpChatEngine {
    * 解析本轮**真正发给 ACP** 的模型 ID。
    *
    * 规则（修复 ST 桥接占位名污染的核心）：
-   * 1. `rawModel` 为空 / 等于 ST 桥接占位名 `antigravity-bridge` → 视为**未覆盖
+   * 1. `rawModel` 为空 / 等于 ST/TT 桥接占位名（`antigravity-gemini` / 历史 `antigravity-bridge`）→ 视为**未覆盖
    *    模型**，一律改用用户在 `#agy-model-select` 选中的全局模型；
    * 2. 外部显式指定了真实模型 ID → 原样沿用。
    *
