@@ -65,6 +65,11 @@ import {
   type ConsoleModalHandle,
 } from './console-modal.js';
 import {
+  createTurnErrorAlertModal,
+  shouldShowPersistentTurnErrorModal,
+  type TurnErrorAlertModalHandle,
+} from '../shared/ui/turn-error-alert-modal.js';
+import {
   activateBridgeConnectionProfile,
   classifyBridgeEndpoint,
   hasBridgeHistory,
@@ -396,6 +401,8 @@ export interface AcpBootstrapHandle {
   switchToSafeMode: () => Promise<boolean>;
   /** 「用量与控制台」弹窗句柄（挂载失败时为 null）。 */
   consoleModal: ConsoleModalHandle | null;
+  /** 「429 / 外审强提醒」手动关闭弹窗句柄（挂载失败时为 null）。 */
+  turnErrorAlertModal?: TurnErrorAlertModalHandle | null;
   /** 「提示词查看器」弹窗句柄（挂载失败时为 null）。 */
   promptInspector: PromptInspectorHandle | null;
   /**
@@ -1121,6 +1128,7 @@ export async function bootAcpMode(
     ...(initialReadiness ? { readiness: initialReadiness } : {}),
   };
   let consoleModal: ConsoleModalHandle | null = null;
+  let turnErrorAlertModal: TurnErrorAlertModalHandle | null = null;
   let accountContextGeneration = 0;
   let currentActiveNodeId = '';
   let quotaRefreshing = false;
@@ -1569,6 +1577,12 @@ export async function bootAcpMode(
       statusBar.setPausedHidden(true);
     }
     if (consoleModal) doc.body.append(consoleModal.root as HTMLElement);
+    turnErrorAlertModal = createTurnErrorAlertModal({
+      doc,
+      onOpenUsage: () => consoleModal?.open('usage'),
+      onOpenLogs: () => consoleModal?.open('logs'),
+    });
+    doc.body.append(turnErrorAlertModal.root);
     // 挂载位就绪：解锁展开态观察器并做一次零副作用自愈检查（已挂载时不写 DOM）。
     statusBar.ensureMounted();
   }
@@ -2480,6 +2494,9 @@ export async function bootAcpMode(
         ? '请求失败（错误码：' + code + '）'
         : '请求失败，请稍后重试';
     toast(detail + '（可在控制台「诊断日志」展开查看含义）');
+    if (shouldShowPersistentTurnErrorModal(event)) {
+      turnErrorAlertModal?.show(event);
+    }
     consoleModal?.refreshLogsIfVisible();
   });
   /**
@@ -3104,6 +3121,7 @@ export async function bootAcpMode(
       // 绝不能在一个已经被销毁的控制台上重开弹窗。
       restoreConsoleTabOnInspectorClose = null;
       promptInspector?.destroy();
+      turnErrorAlertModal?.dispose();
       consoleModal?.dispose();
       // 「扩展程序」面板：清掉卸载防误触定时器并移除自建节点，不留任何残留。
       extensionMenu?.destroy();
@@ -3121,6 +3139,7 @@ export async function bootAcpMode(
     },
     getBindingState: () => bindingState,
     consoleModal,
+    turnErrorAlertModal,
     promptInspector,
     extensionMenu,
   };

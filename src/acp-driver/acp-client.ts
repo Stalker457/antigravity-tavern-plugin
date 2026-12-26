@@ -39,6 +39,7 @@ import {
   type AcpSessionModels,
   type AcpSetModelInput,
   type AcpStreamCallbacks,
+  type AcpUsageStats,
 } from './types.js';
 
 /** 默认启动命令。 */
@@ -604,6 +605,201 @@ export function isThirdPartySystemNoticeChunk(chunkText: unknown): boolean {
   );
   if (!hasPrefix) return false;
   return chunkText.includes(THIRD_PARTY_NOTICE_MARKER);
+}
+
+/* ------------------------------------------------------------------ *
+ * agy 1.6.4+ 执行器内联上游错误识别（伪装成普通正文 + end_turn）
+ * ------------------------------------------------------------------ */
+
+/** 执行器内联上游错误的脱敏错误码（`AcpProtocolError.code`）。 */
+export const ACP_ERROR_INLINE_UPSTREAM = 'ACP_INLINE_UPSTREAM_ERROR';
+
+/** 合法内联上游告警（trim 后）的最大长度上限。 */
+const INLINE_UPSTREAM_WARNING_MAX_TRIMMED_LENGTH = 400;
+/** 原始流式前缀缓冲的绝对字符上限（为首尾少量空白/换行留余量）。 */
+const INLINE_UPSTREAM_WARNING_MAX_RAW_LENGTH = 460;
+/** 首段纯空白（例如 `\n` / `\n\n`）允许暂存的最大字符数，防止长缩进文本被延迟。 */
+const INLINE_UPSTREAM_WARNING_LEADING_WS_MAX = 16;
+/** `agy 1.6.4+` 内联错误前缀严格正则：`⚠ RESOURCE_EXHAUSTED (code 429): ...`。 */
+const INLINE_UPSTREAM_WARNING_RE =
+  /^⚠\uFE0F?\s+([A-Z][A-Z0-9_]{2,48})\s*\(code\s*([45]\d{2})\)\s*:/;
+
+/**
+ * 判断流式首包已累计的正文片段是否**仍然可能**是 `agy` 执行器内联上游错误的前缀。
+ *
+ * 设计红线（保证正常对话 0ms 零延迟）：
+ * - 首字不是空白或 `⚠` → 立即返回 `false`；
+ * - 中文跑团文本如 `⚠ 警告：前方高能` 在 `⚠ ` 之后不是 ASCII 大写字母 `[A-Z]` → 立即返回 `false`；
+ * - 只有逐字节贴合 `^\s*⚠\uFE0F?\s+[A-Z][A-Z0-9_]{2,48}\s*\(code\s*[45]\d{2}\)\s*:` 且
+ *   总长未超限时才返回 `true`，供 `AcpClient.prompt()` 暂存至回合结束或失配瞬间放行。
+ */
+export function couldBeInlineUpstreamWarningPrefix(raw: string): boolean {
+  if (typeof raw !== 'string') return false;
+  if (raw.length === 0) return true;
+  if (raw.length > INLINE_UPSTREAM_WARNING_MAX_RAW_LENGTH) return false;
+
+  let i = 0;
+  while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+  if (i > INLINE_UPSTREAM_WARNING_LEADING_WS_MAX) return false;
+  if (i === raw.length) return true;
+
+  if (raw[i] !== '⚠') return false;
+  i += 1;
+  if (i < raw.length && raw[i] === '\uFE0F') i += 1;
+  if (i === raw.length) return true;
+
+  const wsStart = i;
+  while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+  if (i === wsStart) return false;
+  if (i === raw.length) return true;
+
+  if (!/[A-Z]/.test(raw[i]!)) return false;
+  const reasonStart = i;
+  i += 1;
+  while (i < raw.length && /[A-Z0-9_]/.test(raw[i]!)) i += 1;
+  const reasonLen = i - reasonStart;
+  if (reasonLen > 49) return false;
+  if (i === raw.length) return true;
+  if (reasonLen < 3) return false;
+
+  while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+  if (i === raw.length) return true;
+
+  if (raw[i] !== '(') return false;
+  i += 1;
+  if (i === raw.length) return true;
+
+  const codeLiteral = 'code';
+  const remForCode = raw.slice(i, i + 4);
+  if (remForCode.length < 4) return codeLiteral.startsWith(remForCode);
+  if (remForCode !== codeLiteral) return false;
+  i += 4;
+  if (i === raw.length) return true;
+
+  while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+  if (i === raw.length) return true;
+
+  const d0 = raw[i]!;
+  if (d0 !== '4' && d0 !== '5') return false;
+  i += 1;
+  if (i === raw.length) return true;
+  if (!/\d/.test(raw[i]!)) return false;
+  i += 1;
+  if (i === raw.length) return true;
+  if (!/\d/.test(raw[i]!)) return false;
+  i += 1;
+  if (i === raw.length) return true;
+
+  if (raw[i] !== ')') return false;
+  i += 1;
+  if (i === raw.length) return true;
+
+  while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+  if (i === raw.length) return true;
+
+  if (raw[i] !== ':') return false;
+  return raw.trim().length <= INLINE_UPSTREAM_WARNING_MAX_TRIMMED_LENGTH;
+}
+
+/** 驱动与旧版远程节点的 SSE 出口共用。仅在通过最终校验后主动 flush。 */
+export function createInlineUpstreamWarningStreamBuffer(callbacks: AcpStreamCallbacks) {
+  let pending = '';
+  const events: { kind: 'thought' | 'content'; text: string }[] = [];
+  let buffering = true;
+  let closed = false;
+  const flush = (): void => {
+    if (!buffering || closed) return;
+    buffering = false;
+    pending = '';
+    for (const event of events) {
+      if (event.kind === 'thought') callbacks.onThoughtDelta?.(event.text);
+      else callbacks.onContentDelta?.(event.text);
+    }
+    events.length = 0;
+  };
+  return {
+    onThoughtDelta(delta: string) {
+      if (closed) return;
+      if (buffering && !delta.trim()) {
+        events.push({ kind: 'thought', text: delta });
+        return;
+      }
+      if (buffering) flush();
+      callbacks.onThoughtDelta?.(delta);
+    },
+    onContentDelta(delta: string) {
+      if (closed || !delta) return;
+      if (!buffering) {
+        callbacks.onContentDelta?.(delta);
+        return;
+      }
+      pending += delta;
+      events.push({ kind: 'content', text: delta });
+      if (!couldBeInlineUpstreamWarningPrefix(pending)) flush();
+    },
+    flush,
+    discard() {
+      closed = true;
+      pending = '';
+      events.length = 0;
+    },
+  };
+}
+
+// 普通正文不可信，只接受明确的状态码与原因码组合，尤其不能凭裸 401 使登录失效。
+const INLINE_UPSTREAM_CODES = new Set([
+  '400 INVALID_ARGUMENT',
+  '400 CONTEXT_LENGTH_EXCEEDED',
+  '400 SAFETY',
+  '400 RECITATION',
+  '401 UNAUTHENTICATED',
+  '403 PERMISSION_DENIED',
+  '403 FORBIDDEN',
+  '403 SAFETY',
+  '403 RECITATION',
+  '408 DEADLINE_EXCEEDED',
+  '429 RESOURCE_EXHAUSTED',
+  '429 QUOTA_EXHAUSTED',
+  '429 RATE_LIMIT_EXCEEDED',
+  '429 MODEL_CAPACITY_EXHAUSTED',
+  '500 INTERNAL',
+  '502 UNAVAILABLE',
+  '503 UNAVAILABLE',
+  '503 OVERLOADED',
+  '503 MODEL_CAPACITY_EXHAUSTED',
+  '504 DEADLINE_EXCEEDED',
+]);
+
+/**
+ * 识别 `agy 1.6.4+` 将重试耗尽的上游错误包装成普通正文 + `stopReason: 'end_turn'` 的场景。
+ *
+ * 极保守四重守卫（绝不误杀正常模型回复或技术讨论中引用的错误文本）：
+ * 1. 正文满足流式前缀的全部长度限制；
+ * 2. 本轮无任何思维链文本（`thought` 为空）；
+ * 3. 本轮无任何大于 0 的 `usage` token 计数；
+ * 4. 状态码与原因码组合在白名单内，且严格匹配 `^⚠\uFE0F?\s+([A-Z][A-Z0-9_]{2,48})\s*\(code\s*([45]\d{2})\)\s*:`。
+ *
+ * 命中时返回脱敏上游错误码（例如 `'429 RESOURCE_EXHAUSTED'`），未命中返回空串。
+ */
+export function detectInlineUpstreamErrorCode(
+  text: unknown,
+  thought?: unknown,
+  usage?: AcpUsageStats,
+): string {
+  if (typeof text !== 'string' || !couldBeInlineUpstreamWarningPrefix(text)) return '';
+  if (typeof thought === 'string' && thought.trim().length > 0) return '';
+  if (usage && [
+    usage.inputTokens,
+    usage.cachedReadTokens,
+    usage.cachedWriteTokens,
+    usage.outputTokens,
+    usage.thoughtTokens,
+    usage.totalTokens,
+  ].some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) return '';
+  const match = INLINE_UPSTREAM_WARNING_RE.exec(text.trimStart());
+  if (!match) return '';
+  const code = match[2] + ' ' + match[1];
+  return INLINE_UPSTREAM_CODES.has(code) ? code : '';
 }
 
 
@@ -1443,19 +1639,26 @@ export class AcpClient {
       // 只记录首次：后续增量绝不覆盖 ttft。
       if (firstTokenAt === null) firstTokenAt = Date.now();
     };
-    const aggregated: AcpStreamCallbacks = {
+    const stream = createInlineUpstreamWarningStreamBuffer({
       onThoughtDelta: (delta) => {
-        if (settled || cancelled) return;
-        // 空增量不算首字。
-        if (typeof delta === 'string' && delta.length > 0) markFirstToken();
-        thoughtText += delta;
+        if (delta.length > 0) markFirstToken();
         callbacks.onThoughtDelta?.(delta);
       },
       onContentDelta: (delta) => {
-        if (settled || cancelled) return;
-        if (typeof delta === 'string' && delta.length > 0) markFirstToken();
-        chunkText += delta;
+        markFirstToken();
         callbacks.onContentDelta?.(delta);
+      },
+    });
+    const aggregated: AcpStreamCallbacks = {
+      onThoughtDelta: (delta) => {
+        if (settled || cancelled) return;
+        thoughtText += delta;
+        stream.onThoughtDelta(delta);
+      },
+      onContentDelta: (delta) => {
+        if (settled || cancelled || typeof delta !== 'string' || !delta) return;
+        chunkText += delta;
+        stream.onContentDelta(delta);
       },
       onUsageUpdate: (usage) => {
         // 归一化失败时保留上一份有效快照，绝不用脏数据覆盖。
@@ -1521,11 +1724,27 @@ export class AcpClient {
       const stopReason = upstreamStopReason || (cancelled ? 'cancelled' : 'unknown');
       // 上游回 cancelled 或本地已触发打断，都视为取消轮次（两处口径必须一致）。
       const cancelledRound = cancelled || stopReason === 'cancelled';
+      const normalizedUsage = normalizeAcpUsageStats(record.usage);
+      if (!cancelledRound) {
+        const inlineUpstreamCode = detectInlineUpstreamErrorCode(
+          chunkText,
+          thoughtText,
+          normalizedUsage,
+        );
+        if (inlineUpstreamCode) {
+          throw new AcpProtocolError(
+            'ACP 上游内联错误 (' + inlineUpstreamCode + ') · session/prompt',
+            ACP_ERROR_INLINE_UPSTREAM,
+            { upstreamCode: inlineUpstreamCode },
+          );
+        }
+        stream.flush();
+      }
       return {
         text: chunkText,
         thought: thoughtText,
         stopReason,
-        usage: normalizeAcpUsageStats(record.usage),
+        usage: normalizedUsage,
         sessionId: normalized,
         cancelled: cancelledRound,
         ...buildTimingFields(Date.now()),
@@ -1545,6 +1764,7 @@ export class AcpClient {
       throw error;
     } finally {
       settled = true;
+      stream.discard();
       if (abortTimer) clearTimeout(abortTimer);
       unregister();
       if (abortSignal) abortSignal.removeEventListener('abort', onAbort);

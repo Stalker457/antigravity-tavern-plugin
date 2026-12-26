@@ -4951,6 +4951,289 @@
   word-break: break-all;
 }
 
+/* ---------------- ACP 回合关键告警弹窗（需手动关闭，绝不自动消失） ---------------- */
+
+#agy-turn-error-alert-modal.agy-turn-alert-backdrop {
+  position: fixed;
+  top: 0;
+  left: 0;
+  /* 显式使用视口单位：酒馆移动端 html 带 translateZ(0) 且 body fixed 会令 html 高度退化为 0，inset: 0 会把弹窗顶出屏外。 */
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  z-index: 2147483600; /* 须高于 Prompt Inspector 的遮罩和停靠栏。 */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+    max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  box-sizing: border-box;
+  overflow: hidden;
+  background: rgba(2, 6, 23, 0.68);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+#agy-turn-error-alert-modal button {
+  margin: 0;
+}
+
+#agy-turn-error-alert-modal.agy-turn-alert-backdrop.agy-hidden {
+  display: none !important;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-sizing: border-box;
+  width: min(520px, 100%);
+  max-height: min(88vh, 680px);
+  max-height: min(88dvh, 680px);
+  overflow: hidden;
+  padding: 18px 20px;
+  border-radius: 14px;
+  border: 1px solid rgba(248, 113, 113, 0.42);
+  background: #191d24;
+  color: #f3f4f6;
+  box-shadow: 0 24px 56px rgba(0, 0, 0, 0.68);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-header-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-badge {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(248, 113, 113, 0.5);
+  background: rgba(248, 113, 113, 0.16);
+  color: #fecaca;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-title {
+  margin: 0;
+  color: #ffffff;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #12161d;
+  color: #cbd5e1;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-close:hover {
+  border-color: rgba(248, 113, 113, 0.6);
+  color: #ffffff;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-meta {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #12161d;
+  color: #9ca3af;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-chip.is-code {
+  border-color: rgba(248, 113, 113, 0.4);
+  background: rgba(248, 113, 113, 0.1);
+  color: #fca5a5;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-inline-end: 2px;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: #12161d;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-section-title {
+  color: #93c5fd;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-paragraph {
+  margin: 0;
+  color: #e5e7eb;
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-list {
+  margin: 0;
+  padding-inline-start: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: #d1d5db;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-list-item {
+  overflow-wrap: anywhere;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-lead {
+  color: #f9fafb;
+  font-weight: 600;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-footer {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-btn {
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #12161d;
+  color: #e5e7eb;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-btn:hover {
+  border-color: rgba(96, 165, 250, 0.65);
+  color: #ffffff;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-btn-primary {
+  border-color: rgba(59, 130, 246, 0.85);
+  background: #2563eb;
+  color: #ffffff;
+}
+
+#agy-turn-error-alert-modal .agy-turn-alert-btn-primary:hover {
+  background: #3b82f6;
+  border-color: #60a5fa;
+}
+
+@media (max-width: 520px) {
+  #agy-turn-error-alert-modal.agy-turn-alert-backdrop {
+    padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+      max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  }
+
+  #agy-turn-error-alert-modal .agy-turn-alert-card {
+    gap: 10px;
+    padding: 14px;
+    max-height: calc(100vh - 24px);
+    max-height: calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  }
+
+  #agy-turn-error-alert-modal .agy-turn-alert-actions {
+    flex-wrap: wrap;
+    justify-content: stretch;
+    gap: 8px;
+  }
+
+  #agy-turn-error-alert-modal .agy-turn-alert-btn {
+    flex: 1 1 calc(50% - 4px);
+    text-align: center;
+    white-space: nowrap;
+  }
+
+  #agy-turn-error-alert-modal .agy-turn-alert-btn-primary {
+    flex: 1 0 100%;
+  }
+}
+
+@media (max-height: 520px) {
+  #agy-turn-error-alert-modal.agy-turn-alert-backdrop {
+    padding: max(8px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+      max(8px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  }
+
+  #agy-turn-error-alert-modal .agy-turn-alert-card {
+    gap: 8px;
+    padding: 12px 14px;
+    max-height: calc(100vh - 16px);
+    max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  }
+}
+
 /* @acp layers */
 /* ------------------------------------------------------------------ *
  * 第 5 页签「提示词编排」：现代深色亮蓝（全部作用域收敛在 #agy-console-modal）

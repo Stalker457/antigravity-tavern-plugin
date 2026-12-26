@@ -24,6 +24,12 @@ import {
   type PromptInspectorHandle,
 } from '../shared/ui/prompt-inspector-modal';
 import {
+  createTurnErrorAlertModal,
+  shouldShowPersistentTurnErrorModal,
+  type TurnErrorAlertModalHandle,
+} from '../shared/ui/turn-error-alert-modal';
+import { normalizeAcpTurnErrorEvent } from '../shared/ui/acp-normalizers';
+import {
   createToolPromptMacroSyncState,
   resetToolPromptMacroSyncState,
   syncToolPromptsBeforeSend,
@@ -33,6 +39,7 @@ import type {
   AcpCacheFreshnessInfo,
   AcpContextUsage,
   AcpNodeMutatePayload,
+  AcpTurnErrorEvent,
   OfficialQuotaSnapshot,
 } from '../shared/ui/acp-types';
 import {
@@ -64,6 +71,7 @@ import {
   mergeTtAccount,
   type TtConsoleAddFromPayloadResult,
 } from './tt-console-client';
+import type { StatusResult } from './external-client';
 
 type Handler = (...args: unknown[]) => unknown;
 interface Events {
@@ -390,6 +398,8 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   let binding!: ExternalBinding;
   let accountEpoch = 0, authStatusEpoch = 0, statusSeq = 0, modelSeq = 0;
   let activeRuntimeGeneration = '';
+  let turnErrorBaselineGeneration = '';
+  let lastSeenTurnErrorSeq = 0;
   let cachedContextUsage: AcpContextUsage | null = null;
   let cachedCacheFreshness: AcpCacheFreshnessInfo | null = null;
   let cachedSessionId: string | null = null;
@@ -416,6 +426,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   let panel!: ReturnType<typeof mountExternalPanel>;
   let statusBar!: AcpStatusBarHandle;
   let consoleModal!: ConsoleModalHandle;
+  let turnErrorAlertModal!: TurnErrorAlertModalHandle;
   let promptInspector!: PromptInspectorHandle;
 
   function notify(message: string) {
@@ -733,6 +744,8 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     view.loading = false;
     signedTurnActive = false;
     activeRuntimeGeneration = '';
+    turnErrorBaselineGeneration = '';
+    lastSeenTurnErrorSeq = 0;
     cachedContextUsage = null;
     cachedCacheFreshness = null;
     cachedSessionId = null;
@@ -1631,6 +1644,21 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
         ...(currentChatIdentity ? { chatIdentity: currentChatIdentity } : {}),
       }, { timeoutMs: 4000, signal });
       if (auth !== a || !canAttachTurnTicket(data, t) || !intent.ticketToken.trim()) return;
+      const intentGeneration =
+        typeof intent.runtimeGeneration === 'string' && intent.runtimeGeneration
+          ? intent.runtimeGeneration
+          : activeRuntimeGeneration || (a.nodeId + ':' + a.instanceId);
+      if (
+        intentGeneration &&
+        typeof intent.turnErrorSeq === 'number' &&
+        Number.isSafeInteger(intent.turnErrorSeq) &&
+        intent.turnErrorSeq >= 0
+      ) {
+        if (turnErrorBaselineGeneration !== intentGeneration) {
+          turnErrorBaselineGeneration = intentGeneration;
+          lastSeenTurnErrorSeq = intent.turnErrorSeq;
+        }
+      }
       if (view.offline) {
         view.offline = false;
         view.error = '';
@@ -1664,6 +1692,38 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   function snapshot() {
     const seq = bindingOpSeq, epoch = chatEpoch, session = sessionEpoch;
     return () => !disposed && seq === bindingOpSeq && epoch === chatEpoch && session === sessionEpoch;
+  }
+
+  function parseStatusTurnError(raw: unknown): (AcpTurnErrorEvent & { seq: number }) | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const rec = raw as Record<string, unknown>;
+    const seq = typeof rec.seq === 'number' && Number.isSafeInteger(rec.seq) && rec.seq > 0
+      ? rec.seq
+      : 0;
+    if (!seq) return null;
+    const normalized = normalizeAcpTurnErrorEvent(rec);
+    if (!normalized.errorCode && !normalized.httpStatus) return null;
+    return { ...normalized, seq };
+  }
+
+  function reconcileLastTurnError(status: StatusResult, nodeAuth: NodeAuth) {
+    const generation =
+      typeof status.runtimeGeneration === 'string' && status.runtimeGeneration
+        ? status.runtimeGeneration
+        : nodeAuth.nodeId + ':' + nodeAuth.instanceId;
+    const parsed = parseStatusTurnError(status.lastTurnError);
+    if (turnErrorBaselineGeneration !== generation) {
+      // 首次连接、刷新页面、切节点或远端重启后的首次状态同步仅建立水位线，绝不误弹历史旧错误。
+      turnErrorBaselineGeneration = generation;
+      lastSeenTurnErrorSeq = parsed ? parsed.seq : 0;
+      return;
+    }
+    if (!parsed || parsed.seq <= lastSeenTurnErrorSeq) return;
+    lastSeenTurnErrorSeq = parsed.seq;
+    if (shouldShowPersistentTurnErrorModal(parsed)) {
+      turnErrorAlertModal?.show(parsed);
+    }
+    consoleModal?.refreshLogsIfVisible();
   }
 
   async function refreshStatus(): Promise<boolean> {
@@ -1734,6 +1794,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       clearHostRecoveryTimer();
       ensureHostOnlineStatus();
       render();
+      reconcileLastTurnError(status, a);
 
       // Re-push dirty local preferences/promptLayers if remote generation/revision drifted.
       if (consoleClient.hasPendingConfigSync()) {
@@ -3121,6 +3182,18 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     // Minimal Fake DOM environments may omit body.append.
   }
 
+  // Mount shared persistent 429 / content-safety alert modal (manual close only).
+  turnErrorAlertModal = createTurnErrorAlertModal({
+    doc,
+    onOpenUsage: () => consoleModal.open('usage'),
+    onOpenLogs: () => consoleModal.open('logs'),
+  });
+  try {
+    doc.body?.append(turnErrorAlertModal.root);
+  } catch {
+    // Minimal Fake DOM environments may omit body.append.
+  }
+
   // Mount shared ACP status bar before `#send_form` (with `.qr--buttons` collapse trigger).
   statusBar = mountAcpStatusBar(doc, {
     onSelectModel: (modelId) => {
@@ -3237,6 +3310,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     for (const off of cleanup) off();
     cleanup.length = 0;
     statusBar.cleanup();
+    turnErrorAlertModal.dispose();
     consoleModal.dispose();
     promptInspector.destroy();
     panel.dispose();
@@ -3374,6 +3448,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       consoleClient,
       statusBar,
       consoleModal,
+      turnErrorAlertModal,
       promptInspector,
       dispose,
       get disposed() { return disposed; },

@@ -34,6 +34,7 @@ import type {
   AcpPromptsResponse,
   AcpQuotaRefreshResponse,
   AcpSessionPolicy,
+  AcpTurnErrorEvent,
   OfficialQuotaSnapshot,
 } from '../shared/ui/acp-types';
 import type { TtRemoteUsageDeltaRecord } from './tt-usage-store';
@@ -606,6 +607,10 @@ export interface StatusResult extends BridgeInfo {
   acpKeepAlive?: AcpKeepAliveConfig;
   compatAssistantPrefill?: boolean;
   keepAlivePendingOnce?: boolean;
+  lastTurnError?: TtLastTurnError | null;
+}
+export interface TtLastTurnError extends AcpTurnErrorEvent {
+  seq: number;
 }
 export interface TtUsageDeltaResponse {
   ok: true;
@@ -646,6 +651,8 @@ export interface IntentResult {
   quiet: false;
   ticketToken: string;
   ticket?: { chatKey?: string };
+  runtimeGeneration?: string;
+  turnErrorSeq?: number;
 }
 export interface FreshSessionResult {
   ok: boolean;

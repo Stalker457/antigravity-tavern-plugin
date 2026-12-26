@@ -39,8 +39,12 @@ import { sanitizePromptSourceHints } from '../shared/protocol.js';
 import { LOCAL_NODE_ID } from '../shared/remote-node-protocol.js';
 import {
   ACP_AGENTS_MD_FILE_NAME,
+  ACP_ERROR_INLINE_UPSTREAM,
+  AcpProtocolError,
   DEFAULT_ACP_MODEL_ID,
   clearTailDispatch,
+  createInlineUpstreamWarningStreamBuffer,
+  detectInlineUpstreamErrorCode,
   normalizeAcpContextUsage,
   syncWorkspaceAgentsMd,
   writeTailDispatch,
@@ -3564,7 +3568,10 @@ export class AcpChatEngine {
         { stage: 'ensure_session' },
         true,
       );
-      if (classified.errorType === 'acp_auth_required') this.notifyAuthInvalidated();
+      if (classified.errorType === 'acp_auth_required' &&
+          String((error as Record<string, unknown>)?.code ?? '') !== ACP_ERROR_INLINE_UPSTREAM) {
+        this.notifyAuthInvalidated();
+      }
       this.writeError(
         res,
         classified.httpStatus,
@@ -4285,7 +4292,10 @@ export class AcpChatEngine {
           true,
         );
         this.log('warn', 'promptStream failed ' + classified.errorCode);
-        if (classified.errorType === 'acp_auth_required') this.notifyAuthInvalidated();
+        if (classified.errorType === 'acp_auth_required' &&
+            String((error as Record<string, unknown>)?.code ?? '') !== ACP_ERROR_INLINE_UPSTREAM) {
+          this.notifyAuthInvalidated();
+        }
       }
       if (isStream && !res.writableEnded && res.destroyed !== true) {
         try {
@@ -4451,6 +4461,44 @@ export class AcpChatEngine {
     // 每次 `await` 之后都必须重新读取中断状态（signal 可能随时翻转），
     // 因此统一走这个函数出口，绝不缓存布尔快照。
     const isAborted = (): boolean => input.abortSignal?.aborted === true;
+    const throwIfInlineUpstreamError = (candidate: AcpPromptResult): void => {
+      if (isCancelledResult(candidate)) return;
+      const inlineUpstreamCode = detectInlineUpstreamErrorCode(
+        candidate.text,
+        candidate.thought,
+        candidate.usage,
+      );
+      if (inlineUpstreamCode) {
+        throw new AcpProtocolError(
+          'ACP 上游内联错误 (' + inlineUpstreamCode + ') · session/prompt',
+          ACP_ERROR_INLINE_UPSTREAM,
+          { upstreamCode: inlineUpstreamCode },
+        );
+      }
+    };
+    // 旧版远程节点会先转发正文再返回结果。单片与最终片都必须在合并 usage 前校验。
+    const promptVisibleChunk = async (text: string): Promise<AcpPromptResult> => {
+      const stream = createInlineUpstreamWarningStreamBuffer(input);
+      try {
+        const result = await target.promptStream({
+          ...input.sessionOptions,
+          expectedSessionId,
+          chatKey: input.chatKey,
+          text,
+          modelId: input.modelId,
+          switchModel: false,
+          abortSignal: input.abortSignal,
+          ...(input.onThoughtDelta ? { onThoughtDelta: stream.onThoughtDelta } : {}),
+          ...(input.onContentDelta ? { onContentDelta: stream.onContentDelta } : {}),
+          ...(input.onUsageUpdate ? { onUsageUpdate: input.onUsageUpdate } : {}),
+        });
+        throwIfInlineUpstreamError(result);
+        if (!isAborted() && !isCancelledResult(result)) stream.flush();
+        return result;
+      } finally {
+        stream.discard();
+      }
+    };
     if (isAborted()) return { cancelled: true, result: null };
     if (chunks.length === 0) {
       if (input.plan.status !== 'single' ||
@@ -4459,18 +4507,7 @@ export class AcpChatEngine {
           code: ACP_PROMPT_TOO_LARGE_ERROR_CODE,
         });
       }
-      const result = await target.promptStream({
-        ...input.sessionOptions,
-        expectedSessionId,
-        chatKey: input.chatKey,
-        text: input.promptText,
-        modelId: input.modelId,
-        switchModel: false,
-        abortSignal: input.abortSignal,
-        ...(input.onThoughtDelta ? { onThoughtDelta: input.onThoughtDelta } : {}),
-        ...(input.onContentDelta ? { onContentDelta: input.onContentDelta } : {}),
-        ...(input.onUsageUpdate ? { onUsageUpdate: input.onUsageUpdate } : {}),
-      });
+      const result = await promptVisibleChunk(input.promptText);
       return { cancelled: false, result };
     }
 
@@ -4503,6 +4540,8 @@ export class AcpChatEngine {
         abortSignal: input.abortSignal,
         // 红线：刻意不传 onContentDelta / onThoughtDelta。
       });
+      // 必须在 accumulate 之前校验：前置片命中内联告警时立刻失败，绝不继续白等后续分片。
+      throwIfInlineUpstreamError(preResult);
       accumulate(preResult.usage);
       expectedSessionId ||= preResult.sessionId;
       if (isAborted() || isCancelledResult(preResult)) {
@@ -4517,18 +4556,7 @@ export class AcpChatEngine {
       return { cancelled: true, result: null };
     }
     const finalChunk = chunks[chunks.length - 1]!;
-    const result = await target.promptStream({
-      ...input.sessionOptions,
-      expectedSessionId,
-      chatKey: input.chatKey,
-      text: finalChunk.framedText,
-      modelId: input.modelId,
-      switchModel: false,
-      abortSignal: input.abortSignal,
-      ...(input.onThoughtDelta ? { onThoughtDelta: input.onThoughtDelta } : {}),
-      ...(input.onContentDelta ? { onContentDelta: input.onContentDelta } : {}),
-      ...(input.onUsageUpdate ? { onUsageUpdate: input.onUsageUpdate } : {}),
-    });
+    const result = await promptVisibleChunk(finalChunk.framedText);
     accumulate(result.usage);
     return { cancelled: false, result: { ...result, usage } };
   }

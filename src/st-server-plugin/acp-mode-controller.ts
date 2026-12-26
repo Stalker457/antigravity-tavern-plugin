@@ -911,6 +911,9 @@ export class AcpModeController {
   private readonly clients = new Set<AcpSseClient>();
   private clientSeq = 0;
   private eventSeq = 0;
+  /** 最近一次脱敏的回合错误事件（仅内存，含单调递增 seq；供无 SSE 的 TT 端在回合后同步）。 */
+  private turnErrorSeq = 0;
+  private lastTurnError: (AcpTurnErrorPayload & { seq: number }) | null = null;
   private disposed = false;
 
   constructor(options: AcpModeControllerOptions) {
@@ -1279,6 +1282,7 @@ export class AcpModeController {
   }
 
   clearAccountRuntimeState(nodeId?: string): void {
+    this.lastTurnError = null;
     this.engine.clearAccountRuntimeState(nodeId);
   }
 
@@ -3103,10 +3107,20 @@ export class AcpModeController {
     });
   }
 
+  /** 读取当前控制器最近一次脱敏回合错误（仅内存副本，绝不落盘）。 */
+  getLastTurnError(): (AcpTurnErrorPayload & { seq: number }) | null {
+    return this.lastTurnError ? { ...this.lastTurnError } : null;
+  }
+
+  /** 读取当前控制器的单调递增回合错误序号（未出错时为 0；切号不归零）。 */
+  getLastTurnErrorSeq(): number {
+    return this.turnErrorSeq;
+  }
+
   /** 向 ACP SSE 池广播 ACP_TURN_ERROR（含具体脱敏错误码与解释，供前端及时提示）。 */
   broadcastTurnError(payload: AcpTurnErrorPayload): void {
     if (this.disposed) return;
-    this.broadcast('ACP_TURN_ERROR', {
+    const normalized: AcpTurnErrorPayload = {
       ts: Number.isFinite(Number(payload?.ts)) ? Math.trunc(Number(payload.ts)) : Date.now(),
       errorCode: String(payload?.errorCode ?? 'UNKNOWN').slice(0, 80),
       message: String(payload?.message ?? '').slice(0, 240),
@@ -3115,7 +3129,10 @@ export class AcpModeController {
         ? Math.trunc(Number(payload.httpStatus))
         : 502,
       ...(payload?.modelId ? { modelId: String(payload.modelId).slice(0, 128) } : {}),
-    });
+    };
+    this.turnErrorSeq += 1;
+    this.lastTurnError = { ...normalized, seq: this.turnErrorSeq };
+    this.broadcast('ACP_TURN_ERROR', normalized);
   }
 
   /**

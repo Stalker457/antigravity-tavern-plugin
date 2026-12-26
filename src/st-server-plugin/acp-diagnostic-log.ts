@@ -392,7 +392,7 @@ export function explainAcpErrorCode(rawCode: string): string {
     upper.includes('QUOTA_EXHAUSTED') ||
     upper.includes('RATE_LIMIT')
   ) {
-    return '官方模型 5 小时或每周剩余额度可能已耗尽，或短时间内触发上游限流；建议打开「用量统计」核对剩余额度、切换其他模型池或更换账号。';
+    return '官方模型 5 小时或每周剩余额度可能已耗尽，或短时间内触发上游限流；若在状态栏或「用量统计」确认仍有剩余额度，也可能是当前提示词、预设或设定中的特定内容触发了上游安全外审或风控路由导致返回 429，建议排查最近新增的内容，或切换其他模型池/账号重试。';
   }
   if (isAuthInvalidCode(upper)) {
     return '官方账号登录态已过期或已失效（上游返回 401 / UNAUTHENTICATED）；建议前往「控制中心」点击「网页登录」重新登录。';
@@ -409,14 +409,14 @@ export function explainAcpErrorCode(rawCode: string): string {
   if (upper.includes('ACP_PROMPT_TOO_LARGE')) {
     return '本轮输入体积超过底层单轮约 187 KB（192,000 字节）硬限制或模型上下文窗口的安全上限（> 6 片或估算占用 > 窗口 85%），已在发送前直接拦截，避免模型静默截断尾部规则；建议调低酒馆上下文上限、拆分大文件分批发送，或精简世界书 / 数据库表后重试。';
   }
+  if (upper.includes('SAFETY') || upper.includes('RECITATION')) {
+    return '上游内容安全或引用审查拦截了本次生成输出；可适当调整输入内容后重试。';
+  }
   if (isPermissionDeniedCode(upper)) {
     return '当前账号无权访问所选模型、触发了权限策略拒绝或账号状态受限（上游返回 403 / PERMISSION_DENIED）；请核查账号是否正常，或尝试切换可用模型 / 重新登录。';
   }
   if (upper.includes('CONTEXT_LENGTH') || upper.includes('TOKEN_LIMIT')) {
     return '当前会话上下文已超过所选模型的窗口上限；建议点击「换新会话」开启全新上下文。';
-  }
-  if (upper.includes('SAFETY') || upper.includes('RECITATION')) {
-    return '上游内容安全或引用审查拦截了本次生成输出；可适当调整输入内容后重试。';
   }
   if (upper.includes('400') || upper.includes('INVALID_ARGUMENT')) {
     return '上游拒绝了本次请求参数（可能为模型不可用或上下文格式异常）；建议核对所选模型或点击「换新会话」。';
@@ -497,14 +497,14 @@ function inferHttpAndType(upper: string): { httpStatus: number; errorType: strin
   if (upper.includes(AGY_UPDATE_CODE)) {
     return { httpStatus: 426, errorType: 'agy_cli_update_required' };
   }
+  if (upper.includes('SAFETY') || upper.includes('RECITATION')) {
+    return { httpStatus: 400, errorType: 'acp_content_filtered' };
+  }
   if (isPermissionDeniedCode(upper)) {
     return { httpStatus: 403, errorType: 'acp_permission_denied' };
   }
   if (upper.includes('ACP_PROMPT_TOO_LARGE')) {
     return { httpStatus: 400, errorType: 'acp_prompt_too_large' };
-  }
-  if (upper.includes('SAFETY') || upper.includes('RECITATION')) {
-    return { httpStatus: 400, errorType: 'acp_content_filtered' };
   }
   if (upper.includes('400') || upper.includes('INVALID_ARGUMENT') || upper.includes('CONTEXT_LENGTH')) {
     return { httpStatus: 400, errorType: 'acp_invalid_request' };
