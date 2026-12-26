@@ -1860,11 +1860,12 @@ export class ExternalBinding {
 
       // 存量旧版绑定平滑迁移：将历史占位名 antigravity-bridge 升级为 antigravity-gemini，
       // 修正 TauriTavern 预设界面分词器回退问题，同时不触碰非桥接/外部配置。
-      if (this.host.migrateLegacyBridgeModel(node.v1Url)) {
+      if (this.host.migrateLegacyBridgeModel(node.v1Url) || this.host.hasPendingLegacyBridgeModelPersist(node.v1Url)) {
         try {
           await this.host.withConnectionValidationSuspended('agy-tt-migrate-model', async () => {
             signal?.throwIfAborted();
-            await this.host.saveSettings();
+            const saved = await this.host.saveSettings();
+            if (saved === true) this.host.markLegacyBridgeModelPersisted(node.v1Url);
           });
         } catch {
           /* Best-effort persistence for legacy bridge model migration. */

@@ -175,7 +175,7 @@ export interface RemoteNodeServerOptions {
   probeOfficialAuthStatus?: () => Promise<OfficialAuthCliStatus>;
   probeAuthState?: () => RemoteNodeAuthState | Promise<RemoteNodeAuthState>;
   fetchModels?: () => Promise<{ models: AcpModelInfo[]; defaultModelId: string }>;
-  execUsageCli?: (options?: { appDataDir: string }) => Promise<string>;
+  execUsageCli?: (options?: { appDataDir: string; geminiDir?: string }) => Promise<string>;
   ttFallbackModels?: () => Promise<AcpFallbackModels>;
   ttProbeCacheTtlMs?: number;
   ttMaxRuntimes?: number;
@@ -570,7 +570,6 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   const resolveRemoteCliConfig = () => resolveAcpCliDirConfig({
     appDataDir: configuredAppDataDir,
   });
-  const resolveRemoteCliDir = () => resolveRemoteCliConfig().appDataDir;
   const isOfficialDir = (dir: string) => isSameFilesystemPath(
     dir,
     path.join(
@@ -593,10 +592,12 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   const execUsageCli = () => {
     const run = options.execUsageCli ?? execOfficialQuotaCli;
     if (!usesIsolatedAccount()) return run(undefined);
-    const appDataDir =
-      resolveRemoteCliDir() ??
-      resolveDefaultAcpAppDataDirName(undefined, process.platform, resolveAcpGeminiRootDir().rootPath);
-    return run({ appDataDir });
+    const cliDir = resolveRemoteCliConfig();
+    const resolvedRoot = resolveAcpGeminiRootDir({ geminiDir: cliDir.geminiDir });
+    const appDataDir = cliDir.appDataDir ??
+      resolveDefaultAcpAppDataDirName(undefined, process.platform, resolvedRoot.rootPath);
+    const geminiDir = !resolvedRoot.isLegacy && resolvedRoot.rootPath ? resolvedRoot.rootPath : undefined;
+    return run({ appDataDir, ...(geminiDir ? { geminiDir } : {}) });
   };
 
   const agentHostDir = path.join(dataDir, 'acp-agent-host');
@@ -1342,26 +1343,33 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
   };
 
+  const getCurrentQuotaSnapshot = (): OfficialQuotaSnapshot | null => {
+    if (!lastQuotaSnapshot) return null;
+    const elapsed = now() - lastQuotaFetchedAtMs;
+    const remainingSec = Number.isFinite(elapsed) && elapsed >= 0 && elapsed < quotaCooldownMs
+      ? Math.ceil((quotaCooldownMs - elapsed) / 1000)
+      : 0;
+    return { ...lastQuotaSnapshot, cooldownRemainingSec: remainingSec };
+  };
+
+  const accountSnapshot = () => {
+    const remoteAuthState = quickAuthState();
+    return {
+      remoteAuthState,
+      accountLabel: remoteAuthState === 'unauthenticated' ? '' : auth.getAccountLabel(),
+      authenticated: remoteAuthState === 'authenticated',
+      quota: remoteAuthState === 'unauthenticated' ? null : getCurrentQuotaSnapshot(),
+    };
+  };
+
   const refreshQuota = async (res: http.ServerResponse): Promise<void> => {
-    const nowMs = now();
-    if (
-      lastQuotaSnapshot?.available && !lastQuotaSnapshot.error &&
-      !quotaInFlight &&
-      quotaCooldownMs > 0 &&
-      nowMs - lastQuotaFetchedAtMs < quotaCooldownMs
-    ) {
-      const remainingSec = Math.max(
-        1,
-        Math.ceil((quotaCooldownMs - (nowMs - lastQuotaFetchedAtMs)) / 1000),
-      );
+    const cached = getCurrentQuotaSnapshot();
+    if (cached?.available && !cached.error && !quotaInFlight && cached.cooldownRemainingSec > 0) {
       const payload: RemoteNodeQuotaRefreshResponse = {
         ok: true,
         refreshed: false,
         cooldown: true,
-        quota: {
-          ...lastQuotaSnapshot,
-          cooldownRemainingSec: remainingSec,
-        },
+        quota: cached,
       };
       sendJson(res, 200, payload);
       return;
@@ -1370,7 +1378,6 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     if (!quotaInFlight) {
       const epoch = accountEpoch;
       quotaInFlight = (async (): Promise<OfficialQuotaSnapshot> => {
-        const previous = lastQuotaSnapshot;
         let error = 'OFFICIAL_QUOTA_UNPARSEABLE';
         try {
           const pools = parseAgyUsageTsv(await execUsageCli());
@@ -1378,7 +1385,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
             const fetchedAt = now();
             const snapshot = {
               available: true, pools, fetchedAt,
-              cooldownRemainingSec: Math.ceil(quotaCooldownMs / 1000),
+              cooldownRemainingSec: Math.max(0, Math.ceil(quotaCooldownMs / 1000)),
             };
             if (accountEpoch === epoch) {
               lastQuotaSnapshot = snapshot;
@@ -1390,11 +1397,12 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
           error = describeQuotaError(err);
         }
         // Only successful samples advance the cache timestamp and start cooldown.
+        const previous = getCurrentQuotaSnapshot();
         return {
           available: previous?.available ?? false,
           pools: previous?.pools ?? [],
           fetchedAt: previous?.fetchedAt ?? null,
-          cooldownRemainingSec: 0,
+          cooldownRemainingSec: previous?.cooldownRemainingSec ?? 0,
           error,
         };
       })().finally(() => {
@@ -2400,15 +2408,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     },
     get acpAppDataDir() { return resolveRemoteAppDataDir(); },
     maxRuntimes: options.ttMaxRuntimes ?? 8,
-    accountSnapshot: () => {
-      const remoteAuthState = quickAuthState();
-      return {
-        remoteAuthState,
-        accountLabel: remoteAuthState === 'unauthenticated' ? '' : auth.getAccountLabel(),
-        authenticated: remoteAuthState === 'authenticated',
-        quota: remoteAuthState === 'unauthenticated' ? null : lastQuotaSnapshot,
-      };
-    },
+    accountSnapshot,
     manage,
     pinTtSession,
     isAdmissionBlocked: () =>

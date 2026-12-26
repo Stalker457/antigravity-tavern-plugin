@@ -489,6 +489,17 @@ class HostAdapter {
     }
   }
 
+  private pendingLegacyModelUrl: string | null = null;
+
+  hasPendingLegacyBridgeModelPersist(expectedV1Url: string): boolean {
+    return this.pendingLegacyModelUrl === expectedV1Url &&
+      !this.isGenerating() && this.ownsConnection(expectedV1Url);
+  }
+
+  markLegacyBridgeModelPersisted(expectedV1Url: string): void {
+    if (this.pendingLegacyModelUrl === expectedV1Url) this.pendingLegacyModelUrl = null;
+  }
+
   migrateLegacyBridgeModel(expectedV1Url: string): boolean {
     if (this.isGenerating() || !this.ownsConnection(expectedV1Url)) return false;
     const oai = this.settings;
@@ -505,6 +516,7 @@ class HostAdapter {
       profileChanged = true;
     }
     if (!modelChanged && !profileChanged) return false;
+    this.pendingLegacyModelUrl = expectedV1Url;
     this.syncControls();
     if (modelChanged) {
       this.emitModelChanged(BRIDGE_MODEL_ID);

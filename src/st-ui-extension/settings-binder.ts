@@ -330,6 +330,38 @@ export async function ensureApiConnected(timeoutMs = 5_000, fresh = false, signa
   });
 }
 
+function syncBridgeModelControls(model: string, modelChanged: boolean): boolean {
+  let changed = false;
+  const modelElement = getInput('custom_model_id');
+  if (modelElement && modelElement.value !== model) {
+    modelElement.value = model;
+    dispatch(modelElement, 'input');
+    changed = true;
+    modelChanged = true;
+  }
+
+  // 若 `#model_custom_select` 已加载匹配选项但仍停在 None / 旧项，则同步选中并触发 change，
+  // 让 ST 原生 onModelChange 刷新 PromptManager 分词器；否则在模型确实变化时补发模型变更事件。
+  let modelSelectDispatched = false;
+  const modelSelectElement = getSelect('model_custom_select');
+  if (modelSelectElement && modelSelectElement.value !== model) {
+    const hasMatchingOption = Array.from(modelSelectElement.options ?? []).some(
+      (option) => option.value === model,
+    );
+    if (hasMatchingOption) {
+      modelSelectElement.value = model;
+      dispatch(modelSelectElement, 'change');
+      changed = true;
+      modelSelectDispatched = true;
+    }
+  }
+  if (modelChanged && !modelSelectDispatched) {
+    emitProfileEvent('CHATCOMPLETION_MODEL_CHANGED', model);
+  }
+
+  return changed;
+}
+
 /**
  * 应用 Bridge 绑定（幂等）。
  *
@@ -387,32 +419,7 @@ function applyBridgeSettingsInternal(binding: BridgeBinding, forceNotifyModelCha
     changed = true;
   }
 
-  const modelElement = getInput('custom_model_id');
-  if (modelElement && modelElement.value !== model) {
-    modelElement.value = model;
-    dispatch(modelElement, 'input');
-    changed = true;
-    modelChanged = true;
-  }
-
-  // 若 `#model_custom_select` 已加载匹配选项但仍停在 None / 旧项，则同步选中并触发 change，
-  // 让 ST 原生 onModelChange 刷新 PromptManager 分词器；否则在模型确实变化时补发模型变更事件。
-  let modelSelectDispatched = false;
-  const modelSelectElement = getSelect('model_custom_select');
-  if (modelSelectElement && modelSelectElement.value !== model) {
-    const hasMatchingOption = Array.from(modelSelectElement.options ?? []).some(
-      (option) => option.value === model,
-    );
-    if (hasMatchingOption) {
-      modelSelectElement.value = model;
-      dispatch(modelSelectElement, 'change');
-      changed = true;
-      modelSelectDispatched = true;
-    }
-  }
-  if ((modelChanged || forceNotifyModelChange) && !modelSelectDispatched) {
-    emitProfileEvent('CHATCOMPLETION_MODEL_CHANGED', model);
-  }
+  if (syncBridgeModelControls(model, modelChanged || forceNotifyModelChange)) changed = true;
 
   const streamElement = getInput('stream_toggle');
   if (streamElement && !streamElement.checked) {
@@ -531,6 +538,43 @@ export function isBridgeCompatibleProfile(profile: Record<string, any>, identity
 export function isOwnedBridgeProfile(profile: Record<string, any>, state: PluginUiState, identity: BridgeEndpointIdentity): boolean {
   return isBridgeCompatibleProfile(profile, identity) &&
     ((!!state.bridgeProfileId && profile.id === state.bridgeProfileId) || profile.name === BRIDGE_PROFILE_NAME);
+}
+
+/** 只迁移旧占位模型，不激活连接、不改密钥，也不接管同地址的用户档案。 */
+export function migrateLegacyBridgeModelInPlace(
+  identity: BridgeEndpointIdentity,
+  targetModel = 'antigravity-gemini',
+): { migrated: boolean; runtimeUpdated: boolean; profileUpdatedCount: number } {
+  const isLegacy = (value: unknown) => String(value ?? '').trim().toLowerCase() === 'antigravity-bridge';
+  const current = readCurrentConnection();
+  const settings = getOaiSettings();
+  let runtimeUpdated = false;
+  if (settings && current.mainApi === 'openai' && current.chatCompletionSource === 'custom' &&
+      isBridgeUrl(current.customUrl, identity) && isLegacy(current.customModel) && current.customModel !== targetModel) {
+    settings.custom_model = targetModel;
+    runtimeUpdated = true;
+    syncBridgeModelControls(targetModel, true);
+  }
+
+  const state = readPluginState();
+  const profiles = getConnectionManager()?.profiles ?? [];
+  const byId = state.bridgeProfileId
+    ? profiles.find(p => isBridgeCompatibleProfile(p, identity) && p.id === state.bridgeProfileId)
+    : undefined;
+  const owned = byId ? [byId] : profiles.filter(p =>
+    isBridgeCompatibleProfile(p, identity) && p.name === BRIDGE_PROFILE_NAME);
+  let profileUpdatedCount = 0;
+  for (const profile of owned) {
+    if (!isLegacy(profile.model) || profile.model === targetModel) continue;
+    const oldProfile = cloneProfile(profile);
+    profile.model = targetModel;
+    profileUpdatedCount++;
+    emitProfileEvent('CONNECTION_PROFILE_UPDATED', oldProfile, profile);
+  }
+
+  const migrated = runtimeUpdated || profileUpdatedCount > 0;
+  if (migrated) saveSettings();
+  return { migrated, runtimeUpdated, profileUpdatedCount };
 }
 
 function locateBridgeProfile(cm: ConnectionManagerLike, state: PluginUiState,

@@ -89,7 +89,16 @@ import {
   AcpPromptLayersStore,
   createAcpPromptLayersStore,
 } from './acp-prompt-layers-store.js';
-import { syncWorkspaceAgentsMd } from '../acp-driver/index.js';
+import {
+  HEADLESS_CLI_APP_DATA_DIR,
+  LEGACY_ACP_GEMINI_DIR,
+  hasAgyAuthFile,
+  isSameFilesystemPath,
+  resolveAcpCliDirConfig,
+  resolveAcpGeminiRootDir,
+  resolveDefaultAcpAppDataDirName,
+  syncWorkspaceAgentsMd,
+} from '../acp-driver/index.js';
 import type {
   AgyModelsResponse,
   BridgeEngineMode,
@@ -115,6 +124,8 @@ import {
 } from './secrets-writer.js';
 import {
   createAcpUsageLedger,
+  execOfficialQuotaCli,
+  type ExecOfficialQuotaCliOptions,
   isLedgerChatRef,
   isLedgerLegacyLabel,
   normalizeUsagePeriod,
@@ -389,6 +400,26 @@ let v1PortOverride: number | null = null;
 /** 单测挂钩：强制覆写「当前是否已确认登录」（`null` = 走真实判定）。 */
 let authenticatedOverride: boolean | null = null;
 
+/** 每次查询重新解析 ACP 目录。桌面端共享系统凭据时沿用官方 CLI 默认参数。 */
+export function resolveStLocalUsageCliOptions(
+  pluginDataDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): ExecOfficialQuotaCliOptions | undefined {
+  const cliDir = resolveAcpCliDirConfig({
+    appDataDir: readAcpRuntimeConfig(pluginDataDir).acpAppDataDir, env, platform,
+  });
+  const root = resolveAcpGeminiRootDir({ geminiDir: cliDir.geminiDir, env, platform });
+  const appDataDir = cliDir.appDataDir ?? resolveDefaultAcpAppDataDirName(undefined, platform, root.rootPath);
+  const fullPath = path.resolve(root.rootPath, appDataDir);
+  const legacy = resolveAcpGeminiRootDir({ geminiDir: LEGACY_ACP_GEMINI_DIR, env, platform });
+  if (isSameFilesystemPath(fullPath, path.join(legacy.rootPath, HEADLESS_CLI_APP_DATA_DIR), platform)) {
+    return undefined;
+  }
+  if (!cliDir.appDataDir && platform !== 'linux' && !hasAgyAuthFile(fullPath, platform)) return undefined;
+  return { appDataDir, ...(!root.isLegacy && root.rootPath ? { geminiDir: root.rootPath } : {}) };
+}
+
 /**
  * 获取（或懒创建）跨模式共享的账本单例。
  *
@@ -405,7 +436,10 @@ function ensureUsageLedger(): AcpUsageLedger | null {
       // 单测 / 显式禁用环境：绝不拉起真实 `agy -p "/usage"` 子进程，额度查询
       // 如实收敛为脱敏失败（随后的「疑似外部退登」账号探测同样被禁用环境
       // 短路成空串 —— 全程零真实子进程）。
-      ...(isAcpDisabledByEnv() ? { execUsageCli: unavailableUsageCli } : {}),
+      execUsageCli: isAcpDisabledByEnv() ? unavailableUsageCli : () => {
+        const options = resolveStLocalUsageCliOptions(dir);
+        return options ? execOfficialQuotaCli(options) : execOfficialQuotaCli();
+      },
     });
     return usageLedgerRef;
   } catch (error) {

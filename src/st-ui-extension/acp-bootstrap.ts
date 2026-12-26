@@ -68,6 +68,7 @@ import {
   activateBridgeConnectionProfile,
   classifyBridgeEndpoint,
   hasBridgeHistory,
+  migrateLegacyBridgeModelInPlace,
   isBridgeUrl,
   preserveBridgeMessageRoles,
   readApiRouteSnapshot,
@@ -100,6 +101,7 @@ import {
   applySelectedModel,
   ACP_QUOTA_COOLDOWN_HINT_TEXT,
   ACP_QUOTA_COOLDOWN_FALLBACK_SEC,
+  formatQuotaCooldownHint,
   type AcpStatusBarHandle,
   mountAcpStatusBar,
 } from '../shared/ui/acp-status-bar.js';
@@ -1123,7 +1125,9 @@ export async function bootAcpMode(
   let currentActiveNodeId = '';
   let quotaRefreshing = false;
   let quotaCooldownUntil = 0;
+  let lastQuotaCooldownToastAt = 0;
   let lastKnownAuthenticated = false;
+  let bridgeModel = 'antigravity-gemini';
   const discoverEndpoint = async (): Promise<void> => {
     try {
       const generation = accountContextGeneration;
@@ -1164,6 +1168,7 @@ export async function bootAcpMode(
       try {
         const config = await client.getConfig();
         rememberActiveBridgeV1Url(config?.bridgeV1Url);
+        if (identity.activeUrl && config?.bridgeModel?.trim()) bridgeModel = config.bridgeModel.trim();
       } catch {
         // 缺少权威地址时等待宿主就绪。
       }
@@ -1176,7 +1181,6 @@ export async function bootAcpMode(
     if (current.route === 'bridge') {
       return (
         classifyBridgeEndpoint(current.customUrl, identity) === 'verified-legacy' ||
-        current.customModel.trim().toLowerCase() === 'antigravity-bridge' ||
         !hasBridgeHistory(identity)
       );
     }
@@ -1267,6 +1271,7 @@ export async function bootAcpMode(
   function advanceAccountContext(): void {
     accountContextGeneration++;
     quotaCooldownUntil = 0;
+    lastQuotaCooldownToastAt = 0;
     quotaRefreshing = false;
     statusBar?.setQuotaState(undefined, { loading: false });
   }
@@ -1399,6 +1404,18 @@ export async function bootAcpMode(
           accountLabel: opts.accountLabel,
           authenticated: opts.authenticated,
         });
+        const refreshedCooldown = Math.max(
+          0,
+          Math.trunc(Number(opts.quota?.cooldownRemainingSec) || 0),
+        );
+        if (refreshedCooldown > 0) {
+          quotaCooldownUntil = Math.max(quotaCooldownUntil, Date.now() + refreshedCooldown * 1000);
+        } else if (opts.ok) {
+          quotaCooldownUntil = Math.max(
+            quotaCooldownUntil,
+            Date.now() + ACP_QUOTA_COOLDOWN_FALLBACK_SEC * 1000,
+          );
+        }
         maybeSelfHealModelsAfterQuota(opts);
       },
       // 网页登录 / 账号刷新 / 重载 ACP / 退出登录之后：状态栏与模型缓存立即同步。
@@ -2235,8 +2252,8 @@ export async function bootAcpMode(
     // 旧口径的兼容字段。优先读 `busy`，否则状态胶囊永远切不到「ACP 生成中」。
     const busyField =
       typeof raw.busy === 'boolean' ? raw.busy : raw.generating;
+    const wasGenerating = generating;
     if (typeof busyField === 'boolean') {
-      const wasGenerating = generating;
       generating = busyField;
       // 进入生成态时立刻收回「✓ 已换新」确认态，绝不与生成中禁用外观冲突。
       if (generating && !wasGenerating) clearFreshSessionDone();
@@ -2388,7 +2405,9 @@ export async function bootAcpMode(
       statusBar?.setQuotaState(undefined, { selectedModel: raw.selectedModel });
       consoleModal?.updateState({ selectedModel: raw.selectedModel });
     }
-    paintStatus();
+    // 宿主可能先结束生成，等 ACP 也空闲后再重试延迟的模型迁移。
+    if (wasGenerating && !generating && !hostGenerating) refreshRoute();
+    else paintStatus();
     // O(1) 兜底：第三方脚本重建 DOM 后顺手确认状态栏 / 收起胶囊仍挂载完好。
     statusBar?.ensureMounted?.();
   };
@@ -2539,6 +2558,13 @@ export async function bootAcpMode(
   function refreshRoute(): void {
     if (disposed) return;
     updateRoute();
+    if (identity.activeUrl && !isPaused && !generating && !hostGenerating && !switching && !bindInFlight &&
+        observed.route === 'bridge') {
+      const result = migrateLegacyBridgeModelInPlace(identity, bridgeModel);
+      // 占位名升级不代表用户切换连接，保留已就绪的主请求。
+      if (result.runtimeUpdated) observed.customModel = bridgeModel;
+      if (result.migrated) updateRoute();
+    }
     if (!switching && !switchFailed && route !== 'unknown' && route !== lastKnownRoute) {
       if (route === 'external') externalCollapsed = true;
       lastKnownRoute = route;
@@ -2622,7 +2648,12 @@ export async function bootAcpMode(
     syncCurrentActiveChat();
     statusBar?.ensureMounted?.();
   });
-  for (const key of ['GENERATION_ENDED', 'GENERATION_STOPPED']) listen(key, () => { hostGenerating = false; });
+  for (const key of ['GENERATION_ENDED', 'GENERATION_STOPPED']) {
+    listen(key, () => {
+      hostGenerating = false;
+      refreshRoute();
+    });
+  }
   for (const key of ['APP_READY', 'SETTINGS_LOADED', 'MAIN_API_CHANGED', 'CHATCOMPLETION_SOURCE_CHANGED',
     'CONNECTION_PROFILE_LOADED', 'OAI_PRESET_CHANGED_AFTER', 'ONLINE_STATUS_CHANGED']) {
     listen(key, () => {
@@ -2692,11 +2723,22 @@ export async function bootAcpMode(
     }
   }
 
+  const toastQuotaCooldown = (fallbackSec = ACP_QUOTA_COOLDOWN_FALLBACK_SEC): void => {
+    const nowMs = Date.now();
+    const remaining = quotaCooldownUntil > nowMs
+      ? Math.max(1, Math.ceil((quotaCooldownUntil - nowMs) / 1000))
+      : Math.max(1, Math.trunc(Number(fallbackSec) || ACP_QUOTA_COOLDOWN_FALLBACK_SEC));
+    // 1 秒内狂点防刷屏，避免连点叠满一屏重复 Toast。
+    if (nowMs - lastQuotaCooldownToastAt < 1000) return;
+    lastQuotaCooldownToastAt = nowMs;
+    toast(formatQuotaCooldownHint(remaining));
+  };
+
   async function onRefreshOfficialQuota(): Promise<void> {
     if (quotaRefreshing || disposed) return;
-    // 红线：冷却期内点击一律前端拦截，绝不发起任何网络请求，只短时 Toast 一次。
+    // 红线：冷却期内点击一律前端拦截，绝不发起任何网络请求，按真实剩余秒数提示一次。
     if (Date.now() < quotaCooldownUntil) {
-      toast(ACP_QUOTA_COOLDOWN_HINT_TEXT);
+      toastQuotaCooldown();
       return;
     }
     const reqGen = accountContextGeneration;
@@ -2743,11 +2785,11 @@ export async function bootAcpMode(
         const code = res.quota?.error || '';
         toast(code ? formatOfficialQuotaErrorText(code) : '获取官方剩余额度失败，请稍后重试');
       } else if (res.cooldown) {
-        // 本地未记录冷却但服务端拦截：同步本地截止时间并给出同一条短提示。
+        // 本地未记录冷却但服务端拦截：同步本地截止时间并按真实剩余秒数提示。
         if (Date.now() >= quotaCooldownUntil) {
-          quotaCooldownUntil = Date.now() + ACP_QUOTA_COOLDOWN_FALLBACK_SEC * 1000;
+          quotaCooldownUntil = Date.now() + (quotaCooldown || ACP_QUOTA_COOLDOWN_FALLBACK_SEC) * 1000;
         }
-        toast(ACP_QUOTA_COOLDOWN_HINT_TEXT);
+        toastQuotaCooldown(quotaCooldown || ACP_QUOTA_COOLDOWN_FALLBACK_SEC);
       }
     } catch {
       if (!disposed && reqGen === accountContextGeneration) {

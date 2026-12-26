@@ -37,6 +37,7 @@ import {
   normalizeAcpAutoRefreshConfig,
   normalizeAcpContextUsage,
   formatOfficialQuotaErrorText,
+  formatQuotaCooldownHint,
   normalizeAcpKeepAliveConfig,
   normalizeAcpLogsClearResponse,
   normalizeAcpLogsResponse,
@@ -259,19 +260,16 @@ export const CONSOLE_QUOTA_LOADING_TEXT = '正在获取官方剩余额度…';
 /** 「刷新额度」按钮的获取中文案。 */
 export const CONSOLE_QUOTA_BUSY_TEXT = '获取中…';
 /**
- * 冷却期内再次点击刷新时的一次性短提示（约 2.8 秒后自动隐藏）。
- *
- * 说明：控制台不再常驻倒计时 / 不再禁用按钮，只在人类强行重复点击的瞬间
- * 温和提示一次冷却窗口长度；文案严格固定，绝不含剩余秒数拼接。
+ * 额度刷新冷却倒计时默认文案（完整 30 秒窗口），实际渲染按真实剩余秒数实时递减。
  */
 export const CONSOLE_QUOTA_COOLDOWN_HINT_TEXT = '30秒后可再次查询';
-/** 短提示的自动隐藏时长（毫秒）。 */
+/** 账号刷新短提示的自动隐藏时长（毫秒）。 */
 export const CONSOLE_COOLDOWN_HINT_MS = 2800;
 /**
  * 官方额度刷新的本地冷却兜底窗口（秒）。
  *
- * 服务端未下发剩余秒数时按此起步，保证「冷却期内点击绝不发请求」的严格防连点；
- * 它只参与点击拦截判定，绝不渲染成任何常驻倒计时。
+ * 服务端未下发剩余秒数时按此起步，既保证冷却期内点击绝不发请求，
+ * 也在控制台标题旁实时展示剩余倒计时并在归零后自动隐藏。
  */
 export const CONSOLE_QUOTA_REFRESH_COOLDOWN_SEC = 30;
 /** 额度窗口缺失时的占位文案。 */
@@ -3154,13 +3152,7 @@ export function createConsoleModal(
    */
   let quotaCooldownHints: HTMLElement[] = [];
   let accountCooldownHints: HTMLElement[] = [];
-  /**
-   * 两组冷却短提示的自动隐藏截止时间戳（0 = 当前不展示）。
-   *
-   * 提示状态只存时间戳：任何一次重绘重建节点后都能按 `now() < until` 恢复，
-   * 绝不会因为一次列表刷新就把刚弹出的提示吞掉。
-   */
-  let quotaCooldownHintUntil = 0;
+  /** 账号冷却短提示的自动隐藏截止时间戳（0 = 当前不展示）；额度倒计时直接以 cooldownUntil 为真相源。 */
   let accountCooldownHintUntil = 0;
   let quotaCooldownHintTimer: ReturnType<typeof setTimeout> | null = null;
   let accountCooldownHintTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3651,6 +3643,7 @@ export function createConsoleModal(
   const dock = (): void => {
     if (disposed || !opened || docked) return;
     docked = true;
+    clearQuotaCooldownTick();
     modal.classList.add('agy-hidden');
     modal.dataset.docked = 'true';
     backdrop.dataset.docked = 'true';
@@ -3673,6 +3666,8 @@ export function createConsoleModal(
     modal.dataset.docked = 'false';
     backdrop.dataset.docked = 'false';
     ensureInitialPosition();
+    paintCooldownHints();
+    scheduleQuotaCooldownTick();
   };
 
   /* ---------------- 通用小组件 ---------------- */
@@ -3749,15 +3744,17 @@ export function createConsoleModal(
   /* ---------------- 数据加载（纯按需，绝不轮询） ---------------- */
 
   /**
-   * 把服务端下发的额度冷却秒数落到本地截止时间戳。
+   * 把服务端下发的额度冷却秒数落到本地截止时间戳，并在控制台打开期间驱动实时滚动倒计时。
    *
    * 红线：只**延长**本地冷却，绝不因为一次 0 冷却的投影把人类刚点出来的
-   * 30 秒保护期提前解除；本函数只影响点击拦截，绝不渲染常驻倒计时。
+   * 30 秒保护期提前解除。
    */
   const syncQuotaCooldown = (seconds: unknown): void => {
     const sec = Math.max(0, Math.trunc(Number(seconds) || 0));
     if (sec <= 0) return;
     cooldownUntil = Math.max(cooldownUntil, now() + sec * 1000);
+    paintCooldownHints();
+    scheduleQuotaCooldownTick();
   };
 
   /**
@@ -5120,16 +5117,39 @@ export function createConsoleModal(
   const remainingCooldownSec = (): number =>
     Math.max(0, Math.ceil((cooldownUntil - now()) / 1000));
 
+  const clearQuotaCooldownTick = (): void => {
+    if (quotaCooldownHintTimer !== null) {
+      clearTimeout(quotaCooldownHintTimer);
+      quotaCooldownHintTimer = null;
+    }
+  };
+
   /**
-   * 按截止时间戳把短提示刷成可见 / 隐藏（重绘后同样会被调用）。
-   *
-   * 红线：文案恒为固定常量，纯 textContent 写入；隐藏态走 hidden 属性，
-   * 不占任何纵向空间。
+   * 控制台打开且处于额度冷却期时，用边界对齐的链式 setTimeout 逐秒更新倒计时
+   * （零 setInterval、关窗 / 收边 / 销毁立刻清理，归零自动隐藏）。
+   */
+  const scheduleQuotaCooldownTick = (): void => {
+    clearQuotaCooldownTick();
+    if (disposed || !opened || docked) return;
+    const remainingMs = cooldownUntil - now();
+    if (remainingMs <= 0) return;
+    const delay = Math.max(16, (remainingMs % 1000) || 1000);
+    quotaCooldownHintTimer = setTimeout(() => {
+      quotaCooldownHintTimer = null;
+      if (disposed || !opened || docked) return;
+      paintCooldownHints();
+      if (remainingCooldownSec() > 0) scheduleQuotaCooldownTick();
+    }, delay);
+  };
+
+  /**
+   * 把冷却提示状态同步到当前所有已挂载的提示节点：
+   * - 额度卡片：处于冷却期即实时展示剩余秒数（30秒 → 29秒 → … → 归零自动隐藏）；
+   * - 账号卡片：冷却期内重复点击短暂展示 2.8 秒后隐藏。
    */
   const paintCooldownHints = (): void => {
     const current = now();
-    const paintGroup = (nodes: HTMLElement[], until: number, text: string): void => {
-      const visible = until > current;
+    const applyGroup = (nodes: HTMLElement[], visible: boolean, text: string): void => {
       for (const node of nodes) {
         node.textContent = visible ? text : '';
         node.hidden = !visible;
@@ -5138,53 +5158,54 @@ export function createConsoleModal(
         node.classList.toggle('agy-hidden', !visible);
       }
     };
-    paintGroup(quotaCooldownHints, quotaCooldownHintUntil, CONSOLE_QUOTA_COOLDOWN_HINT_TEXT);
-    paintGroup(
+    const quotaRemaining = remainingCooldownSec();
+    applyGroup(
+      quotaCooldownHints,
+      quotaRemaining > 0,
+      quotaRemaining > 0 ? formatQuotaCooldownHint(quotaRemaining) : '',
+    );
+    applyGroup(
       accountCooldownHints,
-      accountCooldownHintUntil,
+      accountCooldownHintUntil > current,
       CONSOLE_ACCOUNT_REFRESH_COOLDOWN_HINT_TEXT,
     );
   };
 
-  /** 隐藏某一组短提示并清掉它的定时器（关闭 / dispose 走这里）。 */
+  /** 清理某一组冷却定时器（关闭 / dispose 走这里；额度仅停表，不抹除冷却截止时间）。 */
   const hideCooldownHints = (which: 'quota' | 'account'): void => {
-    const timer = which === 'quota' ? quotaCooldownHintTimer : accountCooldownHintTimer;
-    if (timer !== null) clearTimeout(timer);
     if (which === 'quota') {
-      quotaCooldownHintTimer = null;
-      quotaCooldownHintUntil = 0;
-    } else {
-      accountCooldownHintTimer = null;
-      accountCooldownHintUntil = 0;
+      clearQuotaCooldownTick();
+      paintCooldownHints();
+      return;
     }
+    if (accountCooldownHintTimer !== null) {
+      clearTimeout(accountCooldownHintTimer);
+      accountCooldownHintTimer = null;
+    }
+    accountCooldownHintUntil = 0;
     paintCooldownHints();
   };
 
-  /** 展示某一组短提示，并在约 2.8 秒后自动隐藏（再次触发即重新计时）。 */
+  /** 展示账号冷却短提示，并在约 2.8 秒后自动隐藏（再次触发即重新计时）。 */
   const showCooldownHints = (which: 'quota' | 'account'): void => {
+    if (which === 'quota') {
+      paintCooldownHints();
+      scheduleQuotaCooldownTick();
+      return;
+    }
     const until = now() + CONSOLE_COOLDOWN_HINT_MS;
-    const previous = which === 'quota' ? quotaCooldownHintTimer : accountCooldownHintTimer;
-    if (previous !== null) clearTimeout(previous);
-    if (which === 'quota') quotaCooldownHintUntil = until;
-    else accountCooldownHintUntil = until;
+    if (accountCooldownHintTimer !== null) clearTimeout(accountCooldownHintTimer);
+    accountCooldownHintUntil = until;
     paintCooldownHints();
-    const timer = setTimeout(() => {
+    accountCooldownHintTimer = setTimeout(() => {
       if (disposed) return;
-      // 只清自己这一组：另一组的提示可能刚刚被重新触发。
-      if (which === 'quota') {
-        quotaCooldownHintTimer = null;
-        if (now() >= quotaCooldownHintUntil) quotaCooldownHintUntil = 0;
-      } else {
-        accountCooldownHintTimer = null;
-        if (now() >= accountCooldownHintUntil) accountCooldownHintUntil = 0;
-      }
+      accountCooldownHintTimer = null;
+      if (now() >= accountCooldownHintUntil) accountCooldownHintUntil = 0;
       paintCooldownHints();
     }, CONSOLE_COOLDOWN_HINT_MS);
-    if (which === 'quota') quotaCooldownHintTimer = timer;
-    else accountCooldownHintTimer = timer;
   };
 
-  /** 额度刷新按钮命中冷却：短提示一次，绝不发请求。 */
+  /** 额度刷新按钮命中冷却：同步刷新剩余倒计时并确保逐秒推进，绝不发请求。 */
   const showQuotaCooldownHint = (): void => {
     showCooldownHints('quota');
   };
@@ -14265,6 +14286,7 @@ export function createConsoleModal(
     ensureInitialPosition();
     doc.addEventListener('keydown', onDocumentKeyDown);
     render({ resetScroll: true });
+    scheduleQuotaCooldownTick();
     paintQuotaButton();
     paintAccountBusy();
     // 仅在打开弹窗时单次请求当前 Tab 对应数据（绝不轮询）。
@@ -14515,6 +14537,9 @@ export function createConsoleModal(
       if (patch.activeNodeId?.trim() && patch.activeNodeId.trim() !== activeNodeId) resetNodeLogin();
       if (!isAuthActionPending() && 'quota' in patch && patch.quota !== undefined) {
         quota = patch.quota;
+        if (patch.quota && typeof patch.quota.cooldownRemainingSec === 'number' && patch.quota.cooldownRemainingSec > 0) {
+          syncQuotaCooldown(patch.quota.cooldownRemainingSec);
+        }
       }
       if (typeof patch.statusText === 'string') statusText = patch.statusText.trim();
       if (typeof patch.selectedModel === 'string') selectedModel = patch.selectedModel.trim();

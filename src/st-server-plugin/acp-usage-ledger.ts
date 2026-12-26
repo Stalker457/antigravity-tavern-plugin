@@ -461,27 +461,33 @@ export function describeQuotaError(error: unknown): string {
 export interface ExecOfficialQuotaCliOptions {
   timeoutMs?: number;
   appDataDir?: string;
+  geminiDir?: string;
   env?: NodeJS.ProcessEnv;
 }
 
 /**
  * 构造官方额度 CLI 的参数表（纯函数）。
  *
- * - 未提供 `appDataDir` 时严格返回 {@link OFFICIAL_QUOTA_ARGS} 的副本；
- * - 提供非空且不含控制字符的 `appDataDir` 时追加 `['--app-data-dir', trimmed]`。
+ * 按顺序追加应用数据目录和 Gemini 根目录，拒绝含控制字符的目录。
  */
-export function buildOfficialQuotaArgs(appDataDir?: string): string[] {
+export function buildOfficialQuotaArgs(appDataDir?: string, geminiDir?: string): string[] {
+  const args: string[] = [...OFFICIAL_QUOTA_ARGS];
   const trimmed = typeof appDataDir === 'string' ? appDataDir.trim() : '';
-  if (!trimmed || /[\0\r\n]/.test(trimmed)) {
-    return [...OFFICIAL_QUOTA_ARGS];
+  if (appDataDir && /[\0\r\n]/.test(appDataDir)) {
+    throw new Error('Invalid quota app-data directory');
   }
-  return [...OFFICIAL_QUOTA_ARGS, '--app-data-dir', trimmed];
+  if (trimmed) args.push('--app-data-dir', trimmed);
+  if (geminiDir && /[\0\r\n]/.test(geminiDir)) {
+    throw new Error('Invalid quota gemini directory');
+  }
+  const root = geminiDir?.trim();
+  if (root) args.push('--gemini-dir', root);
+  return args;
 }
 
 /**
- * 执行一次 `agy -p "/usage" --output-format text`（可选透传 `--app-data-dir`）并返回 stdout。
+ * 执行一次 `agy -p "/usage" --output-format text`，可选透传 `--app-data-dir` 和 `--gemini-dir`，并返回 stdout。
  *
- * - 基础参数恒定为 {@link OFFICIAL_QUOTA_ARGS} 静态常量，仅在显式提供 `appDataDir` 时追加 `--app-data-dir`；
  * - 使用 `stdio: ['ignore', 'pipe', 'pipe']` 彻底关闭 stdin，避免无头模式阻塞等 EOF；
  * - 在系统临时目录执行、注入 `AGY_TAVERN_ACP_CHILD=1`、`windowsHide: true`、超时与 maxBuffer；
  * - Windows 下按候选名平滑重试，兜底 `%LOCALAPPDATA%\agy\bin\agy.exe`，`.cmd` / `.bat` 走安全 `cmd.exe /d /s /c` 转义；
@@ -493,7 +499,7 @@ export function buildOfficialQuotaArgs(appDataDir?: string): string[] {
  */
 export async function execOfficialQuotaCli(
   timeoutOrOptions: number | ExecOfficialQuotaCliOptions = OFFICIAL_QUOTA_TIMEOUT_MS,
-  extraOptions?: { appDataDir?: string; env?: NodeJS.ProcessEnv },
+  extraOptions?: Omit<ExecOfficialQuotaCliOptions, 'timeoutMs'>,
 ): Promise<string> {
   // 仅实际查询额度时加载子进程工具，账本读写保持独立。
   const { sanitizeAgyChildEnv } = await import('../shared/agy-child-env.js');
@@ -509,11 +515,10 @@ export async function execOfficialQuotaCli(
     typeof timeoutOrOptions === 'object' && timeoutOrOptions !== null && timeoutOrOptions.env
       ? timeoutOrOptions.env
       : extraOptions?.env ?? process.env;
-  // Never fall back to the global account when an isolated directory is invalid.
-  if (appDataDir && /[\0\r\n]/.test(appDataDir)) {
-    throw new Error('Invalid quota app-data directory');
-  }
-  const cliArgs = buildOfficialQuotaArgs(appDataDir);
+  const geminiDir = typeof timeoutOrOptions === 'object' && timeoutOrOptions !== null
+    ? timeoutOrOptions.geminiDir
+    : extraOptions?.geminiDir;
+  const cliArgs = buildOfficialQuotaArgs(appDataDir, geminiDir);
   const candidates = resolveOfficialQuotaRuntimeCandidates({ platform: process.platform, env: baseEnv });
   const effectiveTimeout = normalizePositiveInt(rawTimeout, OFFICIAL_QUOTA_TIMEOUT_MS);
   return new Promise<string>((resolve, reject) => {
@@ -1448,7 +1453,7 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
   const cooldownRemainingMs = (): number => {
     if (lastAttemptAt === null) return 0;
     const elapsed = nowMs() - lastAttemptAt;
-    if (!Number.isFinite(elapsed)) return 0;
+    if (!Number.isFinite(elapsed) || elapsed < 0) return 0;
     const remaining = cooldownMs - elapsed;
     return remaining > 0 ? remaining : 0;
   };
@@ -1539,9 +1544,11 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
           : null;
       if (customMinInterval !== null) {
         // 自动刷新同时参考内存 lastAttemptAt（防失败死循环）与落盘 quotaFetchedAt（防重启后重复刷）。
-        const lastBaseline = Math.max(lastAttemptAt ?? 0, quotaFetchedAt ?? 0);
+        const now = nowMs();
+        const validAt = (at: number | null) => at !== null && Number.isFinite(at) && at > 0 && at <= now ? at : 0;
+        const lastBaseline = Math.max(validAt(lastAttemptAt), validAt(quotaFetchedAt));
         if (lastBaseline > 0) {
-          const elapsed = nowMs() - lastBaseline;
+          const elapsed = now - lastBaseline;
           if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < customMinInterval) {
             return Promise.resolve({
               ok: true,

@@ -1960,3 +1960,11 @@ export function normalizeModelsResponse(value: unknown): AgyModelsResponse {
       : {}),
   };
 }
+
+/** 按真实剩余冷却秒数格式化额度冷却提示（最少 1 秒，供状态栏 Toast 与控制台滚动倒计时共用）。 */
+export function formatQuotaCooldownHint(seconds: unknown, fallbackSec = 30): string {
+  const raw = Number(seconds);
+  const fb = Number.isFinite(fallbackSec) && fallbackSec > 0 ? Math.max(1, Math.trunc(fallbackSec)) : 30;
+  const sec = Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.ceil(raw)) : fb;
+  return `${sec}秒后可再次查询`;
+}

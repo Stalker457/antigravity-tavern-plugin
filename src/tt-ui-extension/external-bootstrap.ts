@@ -8,6 +8,8 @@ import {
 import { allowsRemoteWebLogin, classifyEndpointSecurity } from '../shared/remote-node-protocol';
 import {
   ACP_FRESHNESS_TICK_MS,
+  ACP_QUOTA_COOLDOWN_FALLBACK_SEC,
+  formatQuotaCooldownHint,
   mountAcpStatusBar,
   type AcpStatusBarHandle,
   type AcpStatusPresentation,
@@ -289,6 +291,17 @@ function describeProbeReason(reason: string): string {
   }
 }
 
+function resolveStorage(win: object, provided?: StorageLike): StorageLike | undefined {
+  if (provided) return provided;
+  try {
+    const s = (win as { localStorage?: StorageLike })?.localStorage ?? globalThis.localStorage;
+    return typeof s?.getItem === 'function' && typeof s?.setItem === 'function' &&
+      typeof s?.removeItem === 'function' ? s : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function start(options: BootOptions, win: object, doc: Document, release: () => void) {
   const getContext = options.getContext ??
     (() => (win as { SillyTavern: { getContext(): Context } }).SillyTavern.getContext());
@@ -299,7 +312,8 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   const host = result.adapter;
   const events = ctx.eventSource as Events;
   const now = options.now ?? Date.now;
-  const { fetchImpl, storage } = options;
+  const { fetchImpl } = options;
+  const storage = resolveStorage(win, options.storage);
   const toast = options.toast;
   const customOfflineReconnectDelays = Array.isArray(options.offlineReconnectDelaysMs) &&
     options.offlineReconnectDelaysMs.length > 0 &&
@@ -367,6 +381,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   let lastHostRecoveryAt = 0;
   let syncingHostOnlineStatus = false;
   let routeInputTimer: ReturnType<typeof setTimeout> | undefined;
+  let postTurnRouteTimer: ReturnType<typeof setTimeout> | undefined;
   let freshTimer: ReturnType<typeof setTimeout> | undefined;
   let freshnessTimer: ReturnType<typeof setTimeout> | undefined;
   let freshArmedUntil = 0;
@@ -387,8 +402,10 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   let unknownAuthRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let unknownAuthRetries = 0;
   let quotaRefreshing = false, quotaSeq = 0;
-  const quotaAutoAttemptByNode = new Map<string, number>();
-  let quotaAutoAttemptLoaded = false;
+  let lastQuotaCooldownNotifyAt = 0;
+  // Only retain unsaved attempts locally so a later write cannot resurrect
+  // cooldowns another tab has explicitly cleared.
+  const pendingQuotaAttempts = new Map<string, number>();
   let restoreConsoleTabOnInspectorClose: ConsoleTab | null = null;
 
   const toolPromptSyncState = createToolPromptMacroSyncState();
@@ -607,75 +624,61 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     clearUnknownAuthRetryTimer();
   }
 
-  function ensureQuotaAutoAttemptsLoaded(): void {
-    if (quotaAutoAttemptLoaded) return;
-    quotaAutoAttemptLoaded = true;
+  function mergedQuotaAutoAttempts(ts: number): Map<string, number> {
+    const active = (at: number) =>
+      Number.isFinite(at) && at > 0 && at <= ts && ts - at < TT_QUOTA_AUTO_COOLDOWN_MS;
+    // Discard future attempts before comparing tabs so a rollback can start a new window.
+    for (const [nodeId, at] of pendingQuotaAttempts) {
+      if (!active(at)) pendingQuotaAttempts.delete(nodeId);
+    }
+    const attempts = new Map(pendingQuotaAttempts);
     try {
       const raw = storage?.getItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY);
-      if (!raw) return;
+      if (!raw) return attempts;
       const parsed = JSON.parse(raw) as { v?: unknown; nodes?: Record<string, unknown> } | null;
       if (!parsed || parsed.v !== 1 || !parsed.nodes || typeof parsed.nodes !== 'object' || Array.isArray(parsed.nodes)) {
-        return;
+        return attempts;
       }
       for (const [nodeId, value] of Object.entries(parsed.nodes)) {
-        if (typeof nodeId === 'string' && nodeId.trim() && typeof value === 'number' && Number.isFinite(value) && value > 0) {
-          quotaAutoAttemptByNode.set(nodeId, Math.trunc(value));
+        if (nodeId.trim() && typeof value === 'number' && active(value)) {
+          attempts.set(nodeId, Math.max(attempts.get(nodeId) ?? 0, value));
         }
       }
     } catch {
       // Malformed or unavailable storage must never break runtime.
     }
+    return attempts;
   }
 
-  function persistQuotaAutoAttempts(): void {
+  function persistQuotaAutoAttempts(ts: number, clearedNodeId?: string): void {
+    const attempts = mergedQuotaAutoAttempts(ts);
     if (!storage) return;
+    if (clearedNodeId) attempts.delete(clearedNodeId);
     try {
-      const ts = now();
-      const entries: [string, number][] = [];
-      for (const [nodeId, at] of quotaAutoAttemptByNode.entries()) {
-        if (!Number.isFinite(at) || at <= 0) {
-          quotaAutoAttemptByNode.delete(nodeId);
-          continue;
-        }
-        const elapsed = ts - at;
-        if (Number.isFinite(elapsed) && elapsed >= TT_QUOTA_AUTO_COOLDOWN_MS) {
-          quotaAutoAttemptByNode.delete(nodeId);
-          continue;
-        }
-        entries.push([nodeId, at]);
-      }
+      const entries = Array.from(attempts);
       if (entries.length === 0) {
         storage.removeItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY);
-        return;
+      } else {
+        entries.sort((a, b) => b[1] - a[1]);
+        const nodes = Object.fromEntries(entries.slice(0, QUOTA_AUTO_COOLDOWN_MAX_NODES));
+        storage.setItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY, JSON.stringify({ v: 1, nodes }));
       }
-      entries.sort((a, b) => b[1] - a[1]);
-      const kept = entries.slice(0, QUOTA_AUTO_COOLDOWN_MAX_NODES);
-      const nodes: Record<string, number> = {};
-      for (const [nodeId, at] of kept) nodes[nodeId] = at;
-      storage.setItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY, JSON.stringify({ v: 1, nodes }));
+      pendingQuotaAttempts.clear();
     } catch {
       // Storage quota / privacy mode errors are non-fatal.
     }
   }
 
-  function readQuotaAutoAttemptAt(nodeId: string): number {
-    if (!nodeId) return 0;
-    ensureQuotaAutoAttemptsLoaded();
-    return quotaAutoAttemptByNode.get(nodeId) ?? 0;
-  }
-
   function recordQuotaAutoAttempt(nodeId: string, ts: number = now()): void {
     if (!nodeId || !Number.isFinite(ts) || ts <= 0) return;
-    ensureQuotaAutoAttemptsLoaded();
-    quotaAutoAttemptByNode.set(nodeId, Math.trunc(ts));
-    persistQuotaAutoAttempts();
+    pendingQuotaAttempts.set(nodeId, Math.trunc(ts));
+    persistQuotaAutoAttempts(ts);
   }
 
   function clearQuotaAutoCooldown(nodeId: string): void {
     if (!nodeId) return;
-    ensureQuotaAutoAttemptsLoaded();
-    if (!quotaAutoAttemptByNode.delete(nodeId)) return;
-    persistQuotaAutoAttempts();
+    pendingQuotaAttempts.delete(nodeId);
+    persistQuotaAutoAttempts(now(), nodeId);
   }
 
   /**
@@ -683,18 +686,21 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
    * 绝不混用远端节点返回的 `fetchedAt`（防止跨主机时钟偏移绕过冷却）。
    */
   function isQuotaAutoRefreshInCooldown(nodeId: string): boolean {
-    const lastAttemptAt = readQuotaAutoAttemptAt(nodeId);
-    if (lastAttemptAt <= 0) return false;
-    const elapsed = now() - lastAttemptAt;
-    return Number.isFinite(elapsed) && elapsed >= 0 && elapsed < TT_QUOTA_AUTO_COOLDOWN_MS;
+    return mergedQuotaAutoAttempts(now()).has(nodeId);
   }
 
   function applyAccount(patch: ReturnType<typeof mergeTtAccount>) {
+    const prevAuthState = cachedAuthState;
+    const prevAccountLabel = cachedAccountLabel;
+    // Startup authentication and repeated signed-out statuses retain failed attempts.
+    const reauthenticated = prevAuthState === 'unauthenticated' && patch.authenticated;
+    const switched = patch.accountLabel && prevAccountLabel && patch.accountLabel !== prevAccountLabel;
+    const signedOut = cachedAuthenticated && patch.authState === 'unauthenticated';
+    if ((reauthenticated || switched || signedOut) && (!patch.quota?.available || patch.quota.error)) {
+      const resetNodeId = auth?.nodeId ?? binding.activeNodeId;
+      if (resetNodeId) clearQuotaAutoCooldown(resetNodeId);
+    }
     if (patch.reset) {
-      if (!patch.quota?.available || Boolean(patch.quota.error)) {
-        const resetNodeId = auth?.nodeId ?? binding.activeNodeId;
-        if (resetNodeId) clearQuotaAutoCooldown(resetNodeId);
-      }
       advanceAccountEpoch();
       if (!patch.authenticated && patch.authState === 'unauthenticated') {
         modelSeq++;
@@ -719,6 +725,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   }
 
   function resetNodeRuntimeCaches() {
+    lastQuotaCooldownNotifyAt = 0;
     consoleModal?.invalidatePromptLayers();
     statusBar?.closeModelMenu();
     advanceAccountEpoch();
@@ -910,6 +917,8 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     if (auth?.nodeId !== node.id || auth?.instanceId !== node.instanceId ||
         auth.uiToken !== token || !sameNodeEndpoint(auth.endpoint, node.endpoint)) {
       resetNodeRuntimeCaches();
+      // Older nodes may omit auth evidence. A new connection has not confirmed sign-out.
+      cachedAuthState = 'unknown';
     }
     auth = nodeAuth;
     view.credentialState = stateOverride ?? credentialState;
@@ -1417,6 +1426,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       return;
     }
     if (!ALLOWED_MAIN_TURN_TYPES.has(rawType)) return;
+    clearPostTurnRouteTimer();
     const mainType = (rawType || 'normal') as MainTurnType;
     const beforeRoute = view.route;
     syncRouteState();
@@ -1462,6 +1472,36 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     void refreshStatus();
   }
 
+  const POST_TURN_ROUTE_RETRY_DELAYS_MS = [0, 50, 200] as const;
+
+  function clearPostTurnRouteTimer() {
+    if (postTurnRouteTimer !== undefined) {
+      clearTimeout(postTurnRouteTimer);
+      postTurnRouteTimer = undefined;
+    }
+  }
+
+  function syncPostTurnRoute(attempt = 0) {
+    if (disposed || view.working) return;
+    syncRouteState();
+    if (disposed || view.working) return;
+    let stillGenerating = false;
+    try { stillGenerating = host.isGenerating(); } catch { stillGenerating = false; }
+    if (!stillGenerating) {
+      clearPostTurnRouteTimer();
+      return;
+    }
+    const delay = POST_TURN_ROUTE_RETRY_DELAYS_MS[attempt];
+    if (delay === undefined) return;
+    clearPostTurnRouteTimer();
+    postTurnRouteTimer = setTimeout(() => {
+      postTurnRouteTimer = undefined;
+      if (disposed || view.working) return;
+      syncPostTurnRoute(attempt + 1);
+      if (!disposed) render();
+    }, delay);
+  }
+
   function stopTurn() {
     if (disposed) return;
     if (view.working) { pendingRouteDirty = true; return; }
@@ -1469,6 +1509,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     pendingGesture = null;
     turnSeq++;
     view.busy = false;
+    syncPostTurnRoute();
     render();
     triggerPostTurnSync();
   }
@@ -1491,6 +1532,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       turnSeq++;
     }
     view.busy = false;
+    syncPostTurnRoute();
     render();
     triggerPostTurnSync();
   }
@@ -1684,6 +1726,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
         quota: cachedQuota,
       }, status);
       applyAccount(mergedAccount);
+      consoleClient.noteQuotaSnapshot(mergedAccount.quota);
       if (cachedAuthState === 'unknown' && !cachedAuthenticated) {
         scheduleUnknownAuthRetry(a.nodeId, accountEpoch);
       }
@@ -2809,9 +2852,10 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       return;
     }
     if (!force) {
+      if (cachedAuthState === 'unauthenticated' && !cachedAuthenticated) return;
       if (isQuotaAutoRefreshInCooldown(a.nodeId)) return;
       // 若首次连接时 `/tt/ui/status` 已直接带回有效额度快照且尚无本机记录，复用并启动 15 分钟冷却。
-      if (readQuotaAutoAttemptAt(a.nodeId) === 0 && cachedQuota?.available && !cachedQuota.error) {
+      if (cachedQuota?.available && !cachedQuota.error) {
         recordQuotaAutoAttempt(a.nodeId);
         return;
       }
@@ -2848,7 +2892,13 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     try {
       const res = await consoleClient.refreshAcpQuota();
       if (disposed || authorized() !== a || binding.activeNodeId !== a.nodeId || request !== quotaSeq) return;
-      if (res.cooldown) notify('30秒后可再次查询');
+      if (res.cooldown) {
+        const ts = now();
+        if (ts - lastQuotaCooldownNotifyAt >= 1000) {
+          lastQuotaCooldownNotifyAt = ts;
+          notify(formatQuotaCooldownHint(res.quota?.cooldownRemainingSec ?? ACP_QUOTA_COOLDOWN_FALLBACK_SEC));
+        }
+      }
       else if (!res.ok && res.quota?.error) notify(res.quota.error);
     } finally {
       if (request === quotaSeq) quotaRefreshing = false;
@@ -2913,6 +2963,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   });
 
   const consoleClient = createTtConsoleClient({
+    now,
     host: {
       getNodes: () => binding.nodes,
       getActiveNodeId: () => binding.activeNodeId,
@@ -3170,6 +3221,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     clearFreshnessTimer();
     if (freshTimer !== undefined) { clearTimeout(freshTimer); freshTimer = undefined; }
     if (routeInputTimer !== undefined) { clearTimeout(routeInputTimer); routeInputTimer = undefined; }
+    clearPostTurnRouteTimer();
     pendingGesture = null;
     signedTurnActive = false;
     activeQuietDepth = 0;
@@ -3275,6 +3327,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     doc.addEventListener('change', routeInput, true);
     cleanup.push(() => {
       if (routeInputTimer !== undefined) { clearTimeout(routeInputTimer); routeInputTimer = undefined; }
+      clearPostTurnRouteTimer();
       clearUnknownAuthRetryTimer();
       doc.removeEventListener('input', routeInput, true);
       doc.removeEventListener('change', routeInput, true);

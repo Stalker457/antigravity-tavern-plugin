@@ -579,6 +579,7 @@ export function resolveAccountDisplayText(
 export const ACP_QUOTA_COOLDOWN_HINT_TEXT = '30秒后可再次查询';
 /** 本地冷却兜底窗口（秒）：服务端未下发剩余秒数时按此起步，绝不连点轰炸后端。 */
 export const ACP_QUOTA_COOLDOWN_FALLBACK_SEC = 30;
+export { formatQuotaCooldownHint } from './acp-normalizers.js';
 
 /**
  * 格式化状态栏官方额度双环胶囊（如 `G5h 93% | G周 49%`）。

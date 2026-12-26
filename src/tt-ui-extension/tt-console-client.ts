@@ -168,6 +168,7 @@ export interface TtConsoleHostBridge {
 }
 
 export interface TtConsoleClientOptions {
+  now?: () => number;
   host: TtConsoleHostBridge;
   preferences: TtPreferencesStore;
   usageStore: TtUsageStore;
@@ -177,6 +178,7 @@ export interface TtConsoleClientOptions {
 export type TtConsoleAdapter = ConsoleModalClient &
   PromptInspectorClient &
   ToolPromptSyncClient & {
+    noteQuotaSnapshot(quota: OfficialQuotaSnapshot | null): void;
     syncConfigIfDirty(options?: { timeoutMs?: number; silent?: boolean }): Promise<boolean>;
     noteRemoteRuntimeState(
       nodeId: string,
@@ -288,7 +290,29 @@ function buildLocalPromptLayersPayload(
  * `upgradeSystemAgy`) so the shared 5-Tab console stays cleanly scoped to TauriTavern.
  */
 export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsoleAdapter {
-  const { host, preferences, usageStore, usageSync } = options;
+  const { host, preferences, usageStore, usageSync, now = Date.now } = options;
+
+  // Account merges can retain a previous snapshot. Start its clock only once,
+  // including when bootstrap receives it before the dashboard is opened.
+  const quotaTimers = new WeakMap<OfficialQuotaSnapshot, { startedAt: number; totalMs: number }>();
+  function noteQuotaSnapshot(quota: OfficialQuotaSnapshot | null) {
+    if (quota && quota.cooldownRemainingSec > 0 && !quotaTimers.has(quota)) {
+      quotaTimers.set(quota, { startedAt: now(), totalMs: quota.cooldownRemainingSec * 1000 });
+    }
+  }
+  function projectQuota(quota = host.getQuota()): OfficialQuotaSnapshot {
+    if (!quota) return EMPTY_QUOTA;
+    noteQuotaSnapshot(quota);
+    const entry = quotaTimers.get(quota);
+    if (!entry) return quota;
+    const elapsed = now() - entry.startedAt;
+    if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= entry.totalMs) {
+      entry.totalMs = 0; // Keep this snapshot expired even if the clock moves back into its window.
+      return { ...quota, cooldownRemainingSec: 0 };
+    }
+    const remaining = Math.ceil((entry.totalMs - elapsed) / 1000);
+    return { ...quota, cooldownRemainingSec: Math.min(quota.cooldownRemainingSec, remaining) };
+  }
 
   const confirmed = new Map<string, { revision: number; runtimeGeneration: string }>();
   const configQueues = new Map<string, Promise<boolean>>();
@@ -326,7 +350,7 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
     }
     host.onAccountOrQuotaUpdated?.(merged);
     const { accountLabel, authenticated, authState, quota } = merged;
-    return { ...res, accountLabel, authenticated, authState, quota: quota ?? EMPTY_QUOTA };
+    return { ...res, accountLabel, authenticated, authState, quota: projectQuota(quota) };
   }
 
   function staleAccount() {
@@ -538,6 +562,7 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
   }
 
   const adapter: TtConsoleAdapter = {
+    noteQuotaSnapshot,
     syncConfigIfDirty,
     noteRemoteRuntimeState,
     hasPendingConfigSync,
@@ -585,7 +610,7 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
           activeNodeId: activeNode?.id ?? '',
         },
         contextUsage: host.getContextUsage(),
-        quota: host.getQuota() ?? EMPTY_QUOTA,
+        quota: projectQuota(),
         accountLabel: account.accountLabel,
         authenticated: account.authenticated,
         ...(account.cooldownSec !== undefined
@@ -1125,7 +1150,7 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
         const res = await activeAuth.client.getAuthStatus(host.getSignal());
         if (!current()) return staleAccount();
         return enrichAuthStatus(res.ok ? applyEvidence(res) :
-          { ...res, ...host.getAccountState(), quota: host.getQuota() ?? EMPTY_QUOTA }, activeNode);
+          { ...res, ...host.getAccountState(), quota: projectQuota() }, activeNode);
       } catch (error) {
         if (!current()) return staleAccount();
         return enrichAuthStatus(
@@ -1134,7 +1159,7 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
             ok: false,
             state: 'error',
             ...host.getAccountState(),
-            quota: host.getQuota() ?? EMPTY_QUOTA,
+            quota: projectQuota(),
             message: describeClientError(error, '无法读取节点账号状态。'),
           },
           activeNode,
